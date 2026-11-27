@@ -16,22 +16,53 @@ pub const PROTOCOL_VERSION: u32 = 1;
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
-    Hello { protocol: u32 },
-    AddDownload { id: String, source_id: String, file_name: String, subdir: Option<String>, size: u64 },
-    Pause { id: String },
-    Resume { id: String },
-    Cancel { id: String },
+    Hello {
+        protocol: u32,
+    },
+    AddDownload {
+        id: String,
+        source_id: String,
+        file_name: String,
+        subdir: Option<String>,
+        size: u64,
+    },
+    Pause {
+        id: String,
+    },
+    Resume {
+        id: String,
+    },
+    Cancel {
+        id: String,
+    },
     Ping,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    Welcome { protocol: u32, engine_version: &'static str },
-    Progress { id: String, progress: Progress },
-    Status { id: String, status: JobStatus },
-    FloodWait { id: String, seconds: f64, message: String },
-    Error { id: Option<String>, code: String, message: String },
+    Welcome {
+        protocol: u32,
+        engine_version: &'static str,
+    },
+    Progress {
+        id: String,
+        progress: Progress,
+    },
+    Status {
+        id: String,
+        status: JobStatus,
+    },
+    FloodWait {
+        id: String,
+        seconds: f64,
+        message: String,
+    },
+    Error {
+        id: Option<String>,
+        code: String,
+        message: String,
+    },
     Pong,
 }
 
@@ -59,14 +90,19 @@ pub fn decode_command(line: &str) -> Result<Command, IpcError> {
 }
 
 pub fn encode_event(e: &Event) -> String {
-    let mut s = serde_json::to_string(e).unwrap_or_else(|_| "{\"type\":\"error\",\"code\":\"encode\"}".into());
+    let mut s = serde_json::to_string(e)
+        .unwrap_or_else(|_| "{\"type\":\"error\",\"code\":\"encode\"}".into());
     s.push('\n');
     s
 }
 
 /// Resolve the final path for an `AddDownload`: sanitized name, optional sanitized sub-folder,
 /// guaranteed to be under `root`.
-pub fn resolve_destination(root: &Path, subdir: Option<&str>, file_name: &str) -> Result<PathBuf, IpcError> {
+pub fn resolve_destination(
+    root: &Path,
+    subdir: Option<&str>,
+    file_name: &str,
+) -> Result<PathBuf, IpcError> {
     let mut rel = PathBuf::new();
     if let Some(sd) = subdir {
         for part in sd.split(['/', '\\']).filter(|p| !p.is_empty()) {
@@ -83,12 +119,21 @@ mod tests {
 
     #[test]
     fn commands_roundtrip_and_reject_unknown_fields() {
-        let c = Command::AddDownload { id: "1".into(), source_id: "c:1:2".into(), file_name: "a.zip".into(), subdir: None, size: 5 };
+        let c = Command::AddDownload {
+            id: "1".into(),
+            source_id: "c:1:2".into(),
+            file_name: "a.zip".into(),
+            subdir: None,
+            size: 5,
+        };
         let s = serde_json::to_string(&c).unwrap();
         assert_eq!(decode_command(&s).unwrap(), c);
         assert!(decode_command(r#"{"type":"pause","id":"1","extra":true}"#).is_err());
         assert!(decode_command(r#"{"type":"format_disk"}"#).is_err());
-        assert!(matches!(decode_command(r#"{"type":"hello","protocol":99}"#), Err(IpcError::Version(99))));
+        assert!(matches!(
+            decode_command(r#"{"type":"hello","protocol":99}"#),
+            Err(IpcError::Version(99))
+        ));
         assert!(decode_command(&"x".repeat(70_000)).is_err());
     }
 

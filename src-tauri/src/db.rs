@@ -110,7 +110,9 @@ impl AppDb {
     /// Returns `Ok(Default)` ONLY when no settings row exists yet; surfaces DB or JSON errors explicitly (V3-MED-04).
     pub fn load_settings(&self) -> Result<AppSettings, String> {
         let conn = self.conn.lock().unwrap();
-        match conn.query_row("SELECT json FROM settings WHERE id = 1", [], |r| r.get::<_, String>(0)) {
+        match conn.query_row("SELECT json FROM settings WHERE id = 1", [], |r| {
+            r.get::<_, String>(0)
+        }) {
             Ok(json) => serde_json::from_str(&json)
                 .map_err(|e| format!("Corrupt settings JSON in SQLite: {e}")),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(AppSettings::default()),
@@ -161,7 +163,9 @@ impl AppDb {
     /// Atomically inserts the completed history record and removes the pending task in ONE transaction (V3-MED-02 fixed).
     pub fn complete_task_atomically(&self, rec: &HistoryRecord) -> Result<(), String> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction().map_err(|e| format!("Failed starting transaction: {e}"))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed starting transaction: {e}"))?;
         tx.execute(
             "INSERT OR REPLACE INTO history
              (id, filename, dest_path, size_bytes, sha256, avg_speed_bps, completed_at)
@@ -179,14 +183,17 @@ impl AppDb {
         .map_err(|e| format!("Failed inserting history record: {e}"))?;
         tx.execute("DELETE FROM tasks WHERE id = ?1", params![rec.id])
             .map_err(|e| format!("Failed deleting completed task: {e}"))?;
-        tx.commit().map_err(|e| format!("Failed committing completion transaction: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Failed committing completion transaction: {e}"))?;
         Ok(())
     }
 
     pub fn list_pending_tasks(&self) -> Result<Vec<PersistedTask>, String> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
-            .prepare("SELECT id, chat_id, message_id, filename, dest_path, size_bytes, state FROM tasks")
+            .prepare(
+                "SELECT id, chat_id, message_id, filename, dest_path, size_bytes, state FROM tasks",
+            )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {

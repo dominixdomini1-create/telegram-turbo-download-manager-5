@@ -117,7 +117,10 @@ impl ChunkTable {
     pub fn new(n: u32) -> Self {
         let mut counts = [0; 5];
         counts[0] = n;
-        Self { st: vec![ChunkStatus::Pending; n as usize], counts }
+        Self {
+            st: vec![ChunkStatus::Pending; n as usize],
+            counts,
+        }
     }
     pub fn set(&mut self, i: u32, s: ChunkStatus) {
         let old = self.st[i as usize];

@@ -44,7 +44,9 @@ pub enum EngineError {
     Disk { kind: DiskKind, source: io::Error },
     #[error("the Telegram session is invalid or was revoked")]
     AuthInvalid,
-    #[error("Telegram redirected this file to a CDN; CDN downloads are not supported by this engine")]
+    #[error(
+        "Telegram redirected this file to a CDN; CDN downloads are not supported by this engine"
+    )]
     CdnUnsupported,
     #[error("fatal source error: {0}")]
     Source(String),
@@ -62,14 +64,23 @@ pub enum EngineError {
 
 impl EngineError {
     pub fn from_io(e: io::Error) -> Self {
-        EngineError::Disk { kind: classify_io(&e), source: e }
+        EngineError::Disk {
+            kind: classify_io(&e),
+            source: e,
+        }
     }
 
     pub fn code(&self) -> &'static str {
         match self {
             EngineError::Config(_) => "config",
-            EngineError::Disk { kind: DiskKind::Full, .. } => "disk_full",
-            EngineError::Disk { kind: DiskKind::PermissionDenied, .. } => "permission_denied",
+            EngineError::Disk {
+                kind: DiskKind::Full,
+                ..
+            } => "disk_full",
+            EngineError::Disk {
+                kind: DiskKind::PermissionDenied,
+                ..
+            } => "permission_denied",
             EngineError::Disk { .. } => "disk_error",
             EngineError::AuthInvalid => "auth_invalid",
             EngineError::CdnUnsupported => "cdn_unsupported",
@@ -102,12 +113,27 @@ mod tests {
 
     #[test]
     fn classifies_disk_errors() {
-        assert_eq!(classify_io(&io::Error::from(io::ErrorKind::StorageFull)), DiskKind::Full);
-        assert_eq!(classify_io(&io::Error::from(io::ErrorKind::PermissionDenied)), DiskKind::PermissionDenied);
-        assert_eq!(classify_io(&io::Error::from(io::ErrorKind::NotFound)), DiskKind::Other);
+        assert_eq!(
+            classify_io(&io::Error::from(io::ErrorKind::StorageFull)),
+            DiskKind::Full
+        );
+        assert_eq!(
+            classify_io(&io::Error::from(io::ErrorKind::PermissionDenied)),
+            DiskKind::PermissionDenied
+        );
+        assert_eq!(
+            classify_io(&io::Error::from(io::ErrorKind::NotFound)),
+            DiskKind::Other
+        );
         #[cfg(unix)]
-        assert_eq!(classify_io(&io::Error::from_raw_os_error(28)), DiskKind::Full);
+        assert_eq!(
+            classify_io(&io::Error::from_raw_os_error(28)),
+            DiskKind::Full
+        );
         #[cfg(windows)]
-        assert_eq!(classify_io(&io::Error::from_raw_os_error(112)), DiskKind::Full);
+        assert_eq!(
+            classify_io(&io::Error::from_raw_os_error(112)),
+            DiskKind::Full
+        );
     }
 }

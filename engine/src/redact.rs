@@ -26,7 +26,8 @@ pub fn redact_secrets(input: &str) -> String {
         }
         // Redact bare 5-6 digit Telegram login codes cleanly (fixes Candidate B SEC-B01)
         let trimmed = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-        if (trimmed.len() == 5 || trimmed.len() == 6) && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        if (trimmed.len() == 5 || trimmed.len() == 6) && trimmed.bytes().all(|b| b.is_ascii_digit())
+        {
             out.push_str("[REDACTED_CODE]");
             continue;
         }

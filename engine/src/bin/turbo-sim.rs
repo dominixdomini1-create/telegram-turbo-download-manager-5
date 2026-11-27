@@ -37,8 +37,14 @@ fn mock_cfg(m: &HashMap<String, String>, seed: u64, size: u64) -> MockConfig {
         seed,
         size,
         latency: Duration::from_millis(num(m, "latency-ms", 0u64)),
-        per_conn_bps: m.get("per-conn-mbps").and_then(|v| v.parse::<f64>().ok()).map(|v| (v * 1e6) as u64),
-        link_bps: m.get("link-mbps").and_then(|v| v.parse::<f64>().ok()).map(|v| (v * 1e6) as u64),
+        per_conn_bps: m
+            .get("per-conn-mbps")
+            .and_then(|v| v.parse::<f64>().ok())
+            .map(|v| (v * 1e6) as u64),
+        link_bps: m
+            .get("link-mbps")
+            .and_then(|v| v.parse::<f64>().ok())
+            .map(|v| (v * 1e6) as u64),
         file_dc: None,
     }
 }
@@ -50,7 +56,8 @@ async fn main() {
         "download" => {
             let size: u64 = num(&m, "size", 64 << 20);
             let seed: u64 = num(&m, "seed", 1);
-            let mut cfg = if let Some(max) = m.get("adaptive").and_then(|v| v.parse::<usize>().ok()) {
+            let mut cfg = if let Some(max) = m.get("adaptive").and_then(|v| v.parse::<usize>().ok())
+            {
                 EngineConfig {
                     max_workers: max,
                     start_workers: num(&m, "start", 2usize),
@@ -63,14 +70,25 @@ async fn main() {
             cfg.manifest_interval = Duration::from_millis(num(&m, "manifest-ms", 750u64));
             let dest = PathBuf::from(m.get("dest").expect("--dest required"));
             let src = Arc::new(MockSource::new(mock_cfg(&m, seed, size)));
-            let spec = JobSpec { id: "sim".into(), source_id: format!("sim:{seed}:{size}"), dest, size };
+            let spec = JobSpec {
+                id: "sim".into(),
+                source_id: format!("sim:{seed}:{size}"),
+                dest,
+                size,
+            };
             let dl = Engine::new(cfg).start(spec, src.clone());
             if m.contains_key("trace") {
                 let mut rx = dl.subscribe();
                 tokio::spawn(async move {
                     while rx.changed().await.is_ok() {
                         let p = rx.borrow().clone();
-                        eprintln!("trace: done={:.1}MB inst={:.1}MB/s target={} active={}", p.done_bytes as f64 / 1e6, p.instant_bps / 1e6, p.workers_target, p.workers_active);
+                        eprintln!(
+                            "trace: done={:.1}MB inst={:.1}MB/s target={} active={}",
+                            p.done_bytes as f64 / 1e6,
+                            p.instant_bps / 1e6,
+                            p.workers_target,
+                            p.workers_active
+                        );
                         tokio::time::sleep(Duration::from_millis(900)).await;
                     }
                 });
@@ -102,8 +120,20 @@ async fn main() {
 }
 
 async fn bench(m: &HashMap<String, String>) {
-    let sizes: Vec<u64> = m.get("sizes-mb").map(|s| s.as_str()).unwrap_or("100").split(',').filter_map(|v| v.parse().ok()).collect();
-    let workers: Vec<usize> = m.get("workers").map(|s| s.as_str()).unwrap_or("2,4,8,12,16").split(',').filter_map(|v| v.parse().ok()).collect();
+    let sizes: Vec<u64> = m
+        .get("sizes-mb")
+        .map(|s| s.as_str())
+        .unwrap_or("100")
+        .split(',')
+        .filter_map(|v| v.parse().ok())
+        .collect();
+    let workers: Vec<usize> = m
+        .get("workers")
+        .map(|s| s.as_str())
+        .unwrap_or("2,4,8,12,16")
+        .split(',')
+        .filter_map(|v| v.parse().ok())
+        .collect();
     let link: f64 = num(m, "link-mbps", 14.0);
     let conn: f64 = num(m, "per-conn-mbps", 2.0);
     let lat: u64 = num(m, "latency-ms", 60);
@@ -119,14 +149,29 @@ async fn bench(m: &HashMap<String, String>) {
     ));
     out.push_str("| Size MB | Mode | Avg MB/s | Peak MB/s | Time s | Disk write MB/s | Requests | Retries | Final workers | Verified |\n|---|---|---|---|---|---|---|---|---|---|\n");
 
-    let mut modes: Vec<(String, EngineConfig)> = workers.iter().map(|&w| (format!("{w} workers"), EngineConfig::fixed_workers(w))).collect();
+    let mut modes: Vec<(String, EngineConfig)> = workers
+        .iter()
+        .map(|&w| (format!("{w} workers"), EngineConfig::fixed_workers(w)))
+        .collect();
     let max = workers.iter().copied().max().unwrap_or(16);
-    modes.push((format!("adaptive (max {max})"), EngineConfig { max_workers: max, adapt_interval: Duration::from_secs(2), ..EngineConfig::default() }));
+    modes.push((
+        format!("adaptive (max {max})"),
+        EngineConfig {
+            max_workers: max,
+            adapt_interval: Duration::from_secs(2),
+            ..EngineConfig::default()
+        },
+    ));
 
     let remembered: usize = num(m, "remembered", 8usize).min(max);
     modes.push((
         format!("adaptive, remembered start {remembered}"),
-        EngineConfig { start_workers: remembered, max_workers: max, adapt_interval: Duration::from_secs(2), ..EngineConfig::default() },
+        EngineConfig {
+            start_workers: remembered,
+            max_workers: max,
+            adapt_interval: Duration::from_secs(2),
+            ..EngineConfig::default()
+        },
     ));
 
     for &mb in &sizes {
@@ -144,13 +189,24 @@ async fn bench(m: &HashMap<String, String>) {
             };
             mc.size = size;
             let src = Arc::new(MockSource::new(mc));
-            let spec = JobSpec { id: "b".into(), source_id: format!("b:{mb}"), dest: dest.clone(), size };
+            let spec = JobSpec {
+                id: "b".into(),
+                source_id: format!("b:{mb}"),
+                dest: dest.clone(),
+                size,
+            };
             match Engine::new(cfg.clone()).start(spec, src).wait().await {
                 Ok(Outcome::Completed(r)) => {
                     let ok = verify_file(&dest, seed, size).unwrap_or(false);
                     out.push_str(&format!(
                         "| {mb} | {name} | {:.2} | {:.2} | {:.1} | {:.0} | {} | {} | {} | {} |\n",
-                        r.avg_bps / 1e6, r.peak_bps / 1e6, r.elapsed_secs, r.disk_write_mbps, r.requests, r.retries, r.final_workers,
+                        r.avg_bps / 1e6,
+                        r.peak_bps / 1e6,
+                        r.elapsed_secs,
+                        r.disk_write_mbps,
+                        r.requests,
+                        r.retries,
+                        r.final_workers,
                         if ok { "yes" } else { "NO" }
                     ));
                     let _ = std::fs::remove_file(&dest);

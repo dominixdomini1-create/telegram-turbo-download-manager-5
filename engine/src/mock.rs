@@ -74,7 +74,14 @@ pub struct MockConfig {
 
 impl MockConfig {
     pub fn instant(seed: u64, size: u64) -> Self {
-        Self { seed, size, latency: Duration::ZERO, per_conn_bps: None, link_bps: None, file_dc: None }
+        Self {
+            seed,
+            size,
+            latency: Duration::ZERO,
+            per_conn_bps: None,
+            link_bps: None,
+            file_dc: None,
+        }
     }
 }
 
@@ -172,7 +179,9 @@ impl ChunkSource for MockSource {
                 return Err(FetchError::FileMigrate { dc });
             }
             if !self.authorized.lock().unwrap().contains(&dc) {
-                return Err(FetchError::Fatal(format!("DC {dc} used before authorization")));
+                return Err(FetchError::Fatal(format!(
+                    "DC {dc} used before authorization"
+                )));
             }
         }
 

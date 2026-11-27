@@ -4,8 +4,8 @@
 use std::path::{Component, Path, PathBuf};
 
 const RESERVED: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2",
-    "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 const MAX_NAME_BYTES: usize = 180;
 
@@ -20,9 +20,17 @@ pub fn sanitize_filename(input: &str) -> String {
     let mut s: String = base
         .chars()
         .filter(|c| !c.is_control() && !is_bidi_control(*c))
-        .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') { '_' } else { c })
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
-    s = s.trim_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
+    s = s
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_string();
     if s.is_empty() {
         return "file".into();
     }
@@ -64,8 +72,14 @@ pub fn unique_path(dest: &Path) -> PathBuf {
     if !dest.exists() {
         return dest.to_path_buf();
     }
-    let stem = dest.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let ext = dest.extension().map(|s| format!(".{}", s.to_string_lossy())).unwrap_or_default();
+    let stem = dest
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = dest
+        .extension()
+        .map(|s| format!(".{}", s.to_string_lossy()))
+        .unwrap_or_default();
     let parent = dest.parent().map(Path::to_path_buf).unwrap_or_default();
     for n in 2..100_000 {
         let c = parent.join(format!("{stem} ({n}){ext}"));
@@ -83,7 +97,10 @@ mod tests {
     #[test]
     fn strips_traversal_and_separators() {
         assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
-        assert_eq!(sanitize_filename("..\\..\\Windows\\System32\\evil.dll"), "evil.dll");
+        assert_eq!(
+            sanitize_filename("..\\..\\Windows\\System32\\evil.dll"),
+            "evil.dll"
+        );
         assert_eq!(sanitize_filename("C:\\x\\y.txt"), "y.txt");
         assert_eq!(sanitize_filename(".."), "file");
         assert_eq!(sanitize_filename(""), "file");
@@ -93,7 +110,10 @@ mod tests {
     fn handles_windows_specials() {
         assert_eq!(sanitize_filename("con.txt"), "_con.txt");
         assert_eq!(sanitize_filename("NUL"), "_NUL");
-        assert_eq!(sanitize_filename("a<b>c:d\"e|f?g*.mp4"), "a_b_c_d_e_f_g_.mp4");
+        assert_eq!(
+            sanitize_filename("a<b>c:d\"e|f?g*.mp4"),
+            "a_b_c_d_e_f_g_.mp4"
+        );
         assert_eq!(sanitize_filename("report. "), "report");
         assert_eq!(sanitize_filename("com10.txt"), "com10.txt");
     }
@@ -101,7 +121,10 @@ mod tests {
     #[test]
     fn strips_bidi_override_spoofing() {
         // "invoice\u{202E}fdp.exe" would render as "invoiceexe.pdf"
-        assert_eq!(sanitize_filename("invoice\u{202E}fdp.exe"), "invoicefdp.exe");
+        assert_eq!(
+            sanitize_filename("invoice\u{202E}fdp.exe"),
+            "invoicefdp.exe"
+        );
     }
 
     #[test]

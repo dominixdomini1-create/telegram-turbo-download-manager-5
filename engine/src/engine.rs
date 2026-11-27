@@ -90,11 +90,21 @@ impl EngineConfig {
             "experimental" => 16,
             _ => return None,
         };
-        Some(Self { start_workers: 2.min(max), max_workers: max, ..Self::default() })
+        Some(Self {
+            start_workers: 2.min(max),
+            max_workers: max,
+            ..Self::default()
+        })
     }
 
     pub fn fixed_workers(n: usize) -> Self {
-        Self { start_workers: n, min_workers: n, max_workers: n, adaptive: false, ..Self::default() }
+        Self {
+            start_workers: n,
+            min_workers: n,
+            max_workers: n,
+            adaptive: false,
+            ..Self::default()
+        }
     }
 
     fn validate(&self) -> Result<(), EngineError> {
@@ -238,7 +248,10 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(cfg: EngineConfig) -> Self {
-        Self { cfg, opener: default_opener() }
+        Self {
+            cfg,
+            opener: default_opener(),
+        }
     }
     /// Replace file I/O (used by fault-injection tests).
     pub fn with_opener(mut self, opener: PartOpener) -> Self {
@@ -246,7 +259,10 @@ impl Engine {
         self
     }
     pub fn with_config(&self, cfg: EngineConfig) -> Self {
-        Self { cfg, opener: self.opener.clone() }
+        Self {
+            cfg,
+            opener: self.opener.clone(),
+        }
     }
     pub fn config(&self) -> &EngineConfig {
         &self.cfg
@@ -279,7 +295,11 @@ impl Engine {
         let opener = self.opener.clone();
         let st = state.clone();
         let join = tokio::spawn(async move { run(cfg, opener, spec, source, st, ptx, cap).await });
-        Download { state, progress: prx, join }
+        Download {
+            state,
+            progress: prx,
+            join,
+        }
     }
 }
 
@@ -306,7 +326,12 @@ struct Prepared {
     corrupted: u32,
 }
 
-fn prepare(opener: &PartOpener, cfg: &EngineConfig, spec: &JobSpec, plan: &ChunkPlan) -> Result<Prepared, EngineError> {
+fn prepare(
+    opener: &PartOpener,
+    cfg: &EngineConfig,
+    spec: &JobSpec,
+    plan: &ChunkPlan,
+) -> Result<Prepared, EngineError> {
     if spec.dest.exists() {
         return Err(EngineError::DestinationExists(spec.dest.clone()));
     }
@@ -323,7 +348,8 @@ fn prepare(opener: &PartOpener, cfg: &EngineConfig, spec: &JobSpec, plan: &Chunk
         .filter(|m| m.compatible(&spec.source_id, spec.size, plan.chunk()))
         .filter(|_| part_len == Some(spec.size));
     let fresh = reusable.is_none();
-    let mut manifest = reusable.unwrap_or_else(|| Manifest::new(&spec.source_id, spec.size, plan.chunk(), &spec.dest));
+    let mut manifest = reusable
+        .unwrap_or_else(|| Manifest::new(&spec.source_id, spec.size, plan.chunk(), &spec.dest));
 
     let mut pf = (opener)(&part, spec.size, fresh).map_err(EngineError::from_io)?;
 
@@ -338,12 +364,19 @@ fn prepare(opener: &PartOpener, cfg: &EngineConfig, spec: &JobSpec, plan: &Chunk
         manifest.done.clear();
         manifest.save_atomic(&mpath).map_err(EngineError::from_io)?;
     } else if cfg.verify_on_resume {
-        corrupted = verify_done(&mut *pf, plan, &mut manifest, &mut table).map_err(EngineError::from_io)?;
+        corrupted =
+            verify_done(&mut *pf, plan, &mut manifest, &mut table).map_err(EngineError::from_io)?;
         if corrupted > 0 {
             manifest.save_atomic(&mpath).map_err(EngineError::from_io)?;
         }
     }
-    Ok(Prepared { pf, manifest, table, resumed: recorded - corrupted, corrupted })
+    Ok(Prepared {
+        pf,
+        manifest,
+        table,
+        resumed: recorded - corrupted,
+        corrupted,
+    })
 }
 
 fn abort(sh: &Shared, state: &watch::Sender<RunState>, err: EngineError) {
@@ -412,7 +445,9 @@ async fn fetch_one(ctx: &Ctx, index: u32, state_rx: &mut watch::Receiver<RunStat
             r = tokio::time::timeout(ctx.cfg.request_timeout, ctx.source.fetch(&req)) => Some(r),
             _ = async { let _ = hard.wait_for(|s| matches!(s, RunState::Cancelled | RunState::Aborted)).await; } => None,
         };
-        let Some(res) = res else { return Fetched::Stopped };
+        let Some(res) = res else {
+            return Fetched::Stopped;
+        };
         Metrics::add(&sh.metrics.requests, 1);
         let latency = started.elapsed();
 
@@ -449,11 +484,15 @@ async fn fetch_one(ctx: &Ctx, index: u32, state_rx: &mut watch::Receiver<RunStat
             Ok(Err(FetchError::FileMigrate { dc: target })) => {
                 migrations += 1;
                 if migrations > 8 {
-                    return Fetched::Fatal(EngineError::Source("too many data-center redirects".into()));
+                    return Fetched::Fatal(EngineError::Source(
+                        "too many data-center redirects".into(),
+                    ));
                 }
                 match sh.dc.migrate_to(target, &*ctx.source).await {
                     Ok(()) => continue,
-                    Err(FetchError::AuthInvalid) => return Fetched::Fatal(EngineError::AuthInvalid),
+                    Err(FetchError::AuthInvalid) => {
+                        return Fetched::Fatal(EngineError::AuthInvalid)
+                    }
                     Err(FetchError::Fatal(m)) => return Fetched::Fatal(EngineError::Source(m)),
                     Err(e) => format!("could not authorize DC {target}: {e:?}"),
                 }
@@ -607,7 +646,11 @@ fn writer_loop(
         }
         flush(&mut *pf, &mut manifest, &mut unsynced, &mpath, &sh)
     })();
-    WriterResult { pf, manifest, result }
+    WriterResult {
+        pf,
+        manifest,
+        result,
+    }
 }
 
 fn spawn_ticker(
@@ -627,7 +670,8 @@ fn spawn_ticker(
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let (mut last_t, mut last_b) = (Instant::now(), 0u64);
         let (mut ep_t, mut ep_b) = (Instant::now(), 0u64);
-        let (mut ep_req, mut ep_fail, mut ep_to, mut ep_flood) = (0u64, 0u64, 0u64, sh.flood.triggers());
+        let (mut ep_req, mut ep_fail, mut ep_to, mut ep_flood) =
+            (0u64, 0u64, 0u64, sh.flood.triggers());
         let (mut instant, mut peak) = (0.0f64, 0.0f64);
         let mut last_cap: Option<usize> = cap_rx.as_ref().map(|c| *c.borrow());
         loop {
@@ -649,7 +693,11 @@ fn spawn_ticker(
             let now = Instant::now();
             let dt = (now - last_t).as_secs_f64().max(1e-6);
             let sample = (fetched - last_b) as f64 / dt;
-            instant = if instant == 0.0 { sample } else { instant * 0.6 + sample * 0.4 };
+            instant = if instant == 0.0 {
+                sample
+            } else {
+                instant * 0.6 + sample * 0.4
+            };
             peak = peak.max(instant);
             (last_t, last_b) = (now, fetched);
 
@@ -701,7 +749,8 @@ fn spawn_ticker(
                 avg_bps: avg,
                 peak_bps: peak,
                 eta_secs: (instant > 1.0 && remaining > 0).then(|| remaining as f64 / instant),
-                workers_target: (*target_tx.borrow()).min(cap_rx.as_ref().map(|c| *c.borrow()).unwrap_or(usize::MAX)),
+                workers_target: (*target_tx.borrow())
+                    .min(cap_rx.as_ref().map(|c| *c.borrow()).unwrap_or(usize::MAX)),
                 workers_active: sh.active.load(Relaxed),
                 chunks_total: plan.count(),
                 chunks_done: done_chunks,
@@ -739,14 +788,32 @@ async fn run(
             .await
             .map_err(|e| EngineError::Source(format!("prepare task failed: {e}")))??
     };
-    let Prepared { pf, manifest, table, resumed, corrupted } = prep;
+    let Prepared {
+        pf,
+        manifest,
+        table,
+        resumed,
+        corrupted,
+    } = prep;
 
-    let queue: VecDeque<u32> = (0..plan.count()).filter(|&i| table.needs_download(i)).collect();
+    let queue: VecDeque<u32> = (0..plan.count())
+        .filter(|&i| table.needs_download(i))
+        .collect();
     let pending = queue.len();
-    let already_bytes: u64 = (0..plan.count()).filter(|&i| !table.needs_download(i)).map(|i| plan.len(i)).sum();
+    let already_bytes: u64 = (0..plan.count())
+        .filter(|&i| !table.needs_download(i))
+        .map(|i| plan.len(i))
+        .sum();
 
-    let hard_cap = if cap_rx.is_some() { 64usize } else { cfg.max_workers };
-    let initial_cap = cap_rx.as_ref().map(|c| *c.borrow()).unwrap_or(cfg.max_workers);
+    let hard_cap = if cap_rx.is_some() {
+        64usize
+    } else {
+        cfg.max_workers
+    };
+    let initial_cap = cap_rx
+        .as_ref()
+        .map(|c| *c.borrow())
+        .unwrap_or(cfg.max_workers);
     let spawn_n = if cfg.adaptive {
         cfg.max_workers.max(initial_cap).min(hard_cap)
     } else {
@@ -774,7 +841,9 @@ async fn run(
 
     let writer = {
         let (plan, sh, interval, mpath) = (plan, sh.clone(), cfg.manifest_interval, mpath.clone());
-        tokio::task::spawn_blocking(move || writer_loop(pf, rx, plan, manifest, mpath, sh, interval))
+        tokio::task::spawn_blocking(move || {
+            writer_loop(pf, rx, plan, manifest, mpath, sh, interval)
+        })
     };
     let ticker = spawn_ticker(
         cfg.clone(),
@@ -788,13 +857,25 @@ async fn run(
         controller.clone(),
     );
 
-    let ctx = Arc::new(Ctx { cfg: cfg.clone(), plan, sh: sh.clone(), source });
+    let ctx = Arc::new(Ctx {
+        cfg: cfg.clone(),
+        plan,
+        sh: sh.clone(),
+        source,
+    });
     let mut workers = tokio::task::JoinSet::new();
     let mut spawned = 0usize;
     let max_spawnable = pending.min(hard_cap);
     if pending > 0 {
         for id in 0..spawn_n.min(max_spawnable) {
-            workers.spawn(worker(id, ctx.clone(), state.clone(), target_rx.clone(), cap_rx.clone(), tx.clone()));
+            workers.spawn(worker(
+                id,
+                ctx.clone(),
+                state.clone(),
+                target_rx.clone(),
+                cap_rx.clone(),
+                tx.clone(),
+            ));
             spawned += 1;
         }
     }
@@ -830,7 +911,9 @@ async fn run(
         }
     }
     drop(tx);
-    let wr = writer.await.map_err(|e| EngineError::Source(format!("writer thread failed: {e}")))?;
+    let wr = writer
+        .await
+        .map_err(|e| EngineError::Source(format!("writer thread failed: {e}")))?;
     ticker.abort();
 
     let final_state = *state.borrow();
@@ -841,7 +924,18 @@ async fn run(
     let final_progress = ptx.borrow().clone();
     let (final_workers, recommended) = {
         let c = controller.lock().unwrap();
-        (if cfg.adaptive { c.current() } else { cfg.start_workers }, if cfg.adaptive { c.recommended() } else { cfg.start_workers })
+        (
+            if cfg.adaptive {
+                c.current()
+            } else {
+                cfg.start_workers
+            },
+            if cfg.adaptive {
+                c.recommended()
+            } else {
+                cfg.start_workers
+            },
+        )
     };
     let report = |path: PathBuf| Report {
         path,
@@ -867,7 +961,11 @@ async fn run(
     };
 
     // Writer failures (disk full, permissions) take precedence: the manifest holds only synced chunks.
-    let WriterResult { mut pf, mut manifest, result } = wr;
+    let WriterResult {
+        mut pf,
+        mut manifest,
+        result,
+    } = wr;
     if let Err(e) = result {
         drop(pf);
         return Err(EngineError::from_io(e));
@@ -896,7 +994,13 @@ async fn run(
     }
 
     // Finalize: re-verify every chunk against its CRC, then atomically rename.
-    let (verify, dest, part2, mpath2, plan2) = (cfg.verify_on_finalize, spec.dest.clone(), part.clone(), mpath.clone(), plan);
+    let (verify, dest, part2, mpath2, plan2) = (
+        cfg.verify_on_finalize,
+        spec.dest.clone(),
+        part.clone(),
+        mpath.clone(),
+        plan,
+    );
     let fin = tokio::task::spawn_blocking(move || -> Result<(), EngineError> {
         if verify {
             let mut table = ChunkTable::new(plan2.count());

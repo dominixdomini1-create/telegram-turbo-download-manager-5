@@ -98,7 +98,9 @@ impl AdaptiveController {
     }
 
     pub fn effective_ceiling(&self) -> usize {
-        self.external_budget.min(self.safety_ceiling).max(self.cfg.min)
+        self.external_budget
+            .min(self.safety_ceiling)
+            .max(self.cfg.min)
     }
 
     /// Updates the externally authorized worker budget live when `WorkerBudgetGate` changes (V9-ADAPT-01 fixed).
@@ -259,7 +261,11 @@ mod tests {
     #[test]
     fn climbs_until_link_saturates_then_stops_below_max() {
         let c = run(1.5, 12.0, 2, 16, 12);
-        assert!((8..=10).contains(&c.current()), "settled at {}", c.current());
+        assert!(
+            (8..=10).contains(&c.current()),
+            "settled at {}",
+            c.current()
+        );
         assert!(c.current() < 16, "must not blindly use the maximum");
         assert_eq!(c.recommended(), 8);
     }
@@ -291,7 +297,12 @@ mod tests {
                 ..Default::default()
             });
         }
-        assert!(c.current() < before, "ceiling lost: {} vs {}", c.current(), before);
+        assert!(
+            c.current() < before,
+            "ceiling lost: {} vs {}",
+            c.current(),
+            before
+        );
     }
 
     /// Deterministic V9-ADAPT-01 regression test (zero sleeps):
@@ -337,7 +348,10 @@ mod tests {
         });
         assert_eq!(c.phase(), Phase::Probing);
         assert_eq!(c.effective_ceiling(), 12);
-        assert_eq!(target, 3, "must not jump instantaneously to 12 on cooldown exit");
+        assert_eq!(
+            target, 3,
+            "must not jump instantaneously to 12 on cooldown exit"
+        );
 
         // Subsequent healthy epochs probe gradually above 4 and never exceed 12
         let mut saw_above_4 = false;
@@ -349,12 +363,18 @@ mod tests {
                 ..Default::default()
             });
             assert!(next <= 12, "exceeded external budget: {next}");
-            assert!(next <= prev + 2, "probing step too aggressive: {prev} -> {next}");
+            assert!(
+                next <= prev + 2,
+                "probing step too aggressive: {prev} -> {next}"
+            );
             if next > 4 {
                 saw_above_4 = true;
             }
         }
-        assert!(saw_above_4, "controller failed to probe above 4 after cooldown expired");
+        assert!(
+            saw_above_4,
+            "controller failed to probe above 4 after cooldown expired"
+        );
     }
 
     #[test]

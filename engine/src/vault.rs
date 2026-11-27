@@ -14,7 +14,8 @@ pub fn protect_bytes(plain: &[u8]) -> io::Result<Vec<u8>> {
     use windows_sys::Win32::System::Memory::LocalFree;
 
     let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(plain.len()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "blob too large"))?,
+        cbData: u32::try_from(plain.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "blob too large"))?,
         pbData: plain.as_ptr() as *mut u8,
     };
     let mut out_blob = CRYPT_INTEGER_BLOB {
@@ -35,7 +36,8 @@ pub fn protect_bytes(plain: &[u8]) -> io::Result<Vec<u8>> {
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    let encrypted = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec() };
+    let encrypted =
+        unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec() };
     unsafe {
         LocalFree(out_blob.pbData as *mut _);
     }
@@ -51,7 +53,8 @@ pub fn unprotect_bytes(cipher: &[u8]) -> io::Result<Vec<u8>> {
     use windows_sys::Win32::System::Memory::LocalFree;
 
     let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(cipher.len()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "blob too large"))?,
+        cbData: u32::try_from(cipher.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "blob too large"))?,
         pbData: cipher.as_ptr() as *mut u8,
     };
     let mut out_blob = CRYPT_INTEGER_BLOB {
@@ -72,7 +75,8 @@ pub fn unprotect_bytes(cipher: &[u8]) -> io::Result<Vec<u8>> {
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    let plain = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec() };
+    let plain =
+        unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec() };
     unsafe {
         LocalFree(out_blob.pbData as *mut _);
     }

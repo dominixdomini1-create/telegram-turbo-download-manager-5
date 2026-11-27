@@ -54,12 +54,19 @@ pub fn reservation_key(p: &Path) -> String {
 
 /// Validates that a restored destination path is strictly inside `base_dir` with no traversal components (V3-MED-05 fixed).
 pub fn validate_restored_path(base_dir: &Path, candidate: &Path) -> Result<PathBuf, String> {
-    if candidate.components().any(|c| matches!(c, Component::ParentDir)) {
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
         return Err("Restored path contains parent traversal component".into());
     }
-    let rel = candidate
-        .strip_prefix(base_dir)
-        .map_err(|_| format!("Restored path '{}' is outside configured download_dir '{}'", candidate.display(), base_dir.display()))?;
+    let rel = candidate.strip_prefix(base_dir).map_err(|_| {
+        format!(
+            "Restored path '{}' is outside configured download_dir '{}'",
+            candidate.display(),
+            base_dir.display()
+        )
+    })?;
     safe_join(base_dir, rel).ok_or_else(|| "Restored path failed safe_join validation".into())
 }
 
@@ -84,7 +91,9 @@ impl AppState {
         let settings = match db.load_settings() {
             Ok(s) => s,
             Err(e) => {
-                init_logs.push(format!("WARN: {e}; falling back to default settings until saved."));
+                init_logs.push(format!(
+                    "WARN: {e}; falling back to default settings until saved."
+                ));
                 AppSettings::default()
             }
         };
@@ -128,7 +137,10 @@ impl AppState {
         let key = reservation_key(p);
         let mut guard = self.reserved_paths.lock().unwrap();
         if guard.contains(&key) {
-            return Err(format!("Destination path '{}' is already reserved by another active job", p.display()));
+            return Err(format!(
+                "Destination path '{}' is already reserved by another active job",
+                p.display()
+            ));
         }
         guard.insert(key);
         Ok(())

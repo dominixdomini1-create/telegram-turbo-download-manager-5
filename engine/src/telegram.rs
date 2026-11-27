@@ -263,11 +263,16 @@ impl TelegramSessionManager {
             }
             Err(SignInError::InvalidPassword) => {
                 *self.state.lock().await = LiveAuthState::Disconnected;
-                Err("Incorrect 2FA password. Please request a fresh login code to retry safely.".into())
+                Err(
+                    "Incorrect 2FA password. Please request a fresh login code to retry safely."
+                        .into(),
+                )
             }
             Err(e) => {
                 *self.state.lock().await = LiveAuthState::Disconnected;
-                Err(format!("2FA verification failed ({e}); please restart login."))
+                Err(format!(
+                    "2FA verification failed ({e}); please restart login."
+                ))
             }
         }
     }

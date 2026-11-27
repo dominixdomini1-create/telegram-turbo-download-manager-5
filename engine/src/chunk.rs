@@ -30,8 +30,9 @@ impl ChunkPlan {
                 "chunk size {chunk} is not a valid Telegram request size (must be a multiple of 4096 that divides 1 MiB)"
             )));
         }
-        let count = u32::try_from(size.div_ceil(chunk))
-            .map_err(|_| EngineError::Config(format!("file of {size} bytes has too many chunks")))?;
+        let count = u32::try_from(size.div_ceil(chunk)).map_err(|_| {
+            EngineError::Config(format!("file of {size} bytes has too many chunks"))
+        })?;
         Ok(Self { size, chunk, count })
     }
 
@@ -60,7 +61,9 @@ impl ChunkPlan {
     /// Validate an arbitrary request against Telegram's rules.
     pub fn validate_request(offset: u64, limit: u64) -> Result<(), EngineError> {
         let bad = |why: &str| {
-            Err(EngineError::Config(format!("invalid getFile request offset={offset} limit={limit}: {why}")))
+            Err(EngineError::Config(format!(
+                "invalid getFile request offset={offset} limit={limit}: {why}"
+            )))
         };
         if limit == 0 || limit > MAX_LIMIT {
             return bad("limit out of range");

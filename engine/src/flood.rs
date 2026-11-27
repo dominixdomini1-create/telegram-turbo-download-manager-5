@@ -23,7 +23,8 @@ impl FloodGate {
         if g.map_or(true, |cur| new > cur) {
             *g = Some(new);
         }
-        self.triggers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.triggers
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Time left to wait, if the gate is closed.

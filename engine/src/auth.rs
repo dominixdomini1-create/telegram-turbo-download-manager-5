@@ -52,10 +52,18 @@ pub enum AuthState {
     /// The user has not configured their own api_id / api_hash yet.
     NeedApiCredentials,
     LoggedOut,
-    AwaitingCode { phone: String, attempts: u8 },
-    AwaitingPassword { hint: Option<String>, attempts: u8 },
+    AwaitingCode {
+        phone: String,
+        attempts: u8,
+    },
+    AwaitingPassword {
+        hint: Option<String>,
+        attempts: u8,
+    },
     AwaitingQr,
-    LoggedIn { user_id: i64 },
+    LoggedIn {
+        user_id: i64,
+    },
     /// A stored session was rejected by Telegram; credentials are kept, a new login is needed.
     SessionInvalid,
 }
@@ -63,17 +71,25 @@ pub enum AuthState {
 #[derive(Debug, Clone, PartialEq)]
 pub enum AuthEvent {
     CredentialsSaved,
-    PhoneSubmitted { phone: String },
+    PhoneSubmitted {
+        phone: String,
+    },
     CodeRejected,
-    PasswordRequired { hint: Option<String> },
+    PasswordRequired {
+        hint: Option<String>,
+    },
     PasswordRejected,
     QrRequested,
-    LoginSucceeded { user_id: i64 },
+    LoginSucceeded {
+        user_id: i64,
+    },
     /// Transient network trouble: never changes the state (login recovery).
     NetworkError,
     /// `AUTH_KEY_UNREGISTERED`, `SESSION_REVOKED`, …
     SessionRevoked,
-    SessionRestored { user_id: i64 },
+    SessionRestored {
+        user_id: i64,
+    },
     Logout,
 }
 
@@ -90,39 +106,70 @@ const MAX_ATTEMPTS: u8 = 5;
 pub fn transition(state: &AuthState, event: AuthEvent) -> Result<AuthState, AuthError> {
     use AuthEvent as E;
     use AuthState as S;
-    let illegal = || AuthError::Illegal { state: format!("{state:?}"), event: format!("{event:?}") };
+    let illegal = || AuthError::Illegal {
+        state: format!("{state:?}"),
+        event: format!("{event:?}"),
+    };
     Ok(match (state, &event) {
         (_, E::NetworkError) => state.clone(),
-        (S::LoggedIn { .. } | S::AwaitingCode { .. } | S::AwaitingPassword { .. } | S::AwaitingQr, E::SessionRevoked) => {
-            S::SessionInvalid
-        }
+        (
+            S::LoggedIn { .. }
+            | S::AwaitingCode { .. }
+            | S::AwaitingPassword { .. }
+            | S::AwaitingQr,
+            E::SessionRevoked,
+        ) => S::SessionInvalid,
         (_, E::SessionRevoked) => state.clone(),
         (S::NeedApiCredentials, E::CredentialsSaved) => S::LoggedOut,
-        (S::LoggedOut | S::SessionInvalid | S::AwaitingCode { .. } | S::AwaitingQr, E::PhoneSubmitted { phone }) => {
-            S::AwaitingCode { phone: mask_phone(phone), attempts: 0 }
-        }
+        (
+            S::LoggedOut | S::SessionInvalid | S::AwaitingCode { .. } | S::AwaitingQr,
+            E::PhoneSubmitted { phone },
+        ) => S::AwaitingCode {
+            phone: mask_phone(phone),
+            attempts: 0,
+        },
         (S::AwaitingCode { phone, attempts }, E::CodeRejected) => {
             if attempts + 1 >= MAX_ATTEMPTS {
                 return Err(AuthError::TooManyAttempts);
             }
-            S::AwaitingCode { phone: phone.clone(), attempts: attempts + 1 }
+            S::AwaitingCode {
+                phone: phone.clone(),
+                attempts: attempts + 1,
+            }
         }
-        (S::AwaitingCode { .. }, E::PasswordRequired { hint }) => S::AwaitingPassword { hint: hint.clone(), attempts: 0 },
+        (S::AwaitingCode { .. }, E::PasswordRequired { hint }) => S::AwaitingPassword {
+            hint: hint.clone(),
+            attempts: 0,
+        },
         (S::AwaitingPassword { hint, attempts }, E::PasswordRejected) => {
             if attempts + 1 >= MAX_ATTEMPTS {
                 return Err(AuthError::TooManyAttempts);
             }
-            S::AwaitingPassword { hint: hint.clone(), attempts: attempts + 1 }
+            S::AwaitingPassword {
+                hint: hint.clone(),
+                attempts: attempts + 1,
+            }
         }
         (S::LoggedOut | S::SessionInvalid, E::QrRequested) => S::AwaitingQr,
-        (S::AwaitingQr, E::PasswordRequired { hint }) => S::AwaitingPassword { hint: hint.clone(), attempts: 0 },
-        (S::AwaitingCode { .. } | S::AwaitingPassword { .. } | S::AwaitingQr, E::LoginSucceeded { user_id }) => {
+        (S::AwaitingQr, E::PasswordRequired { hint }) => S::AwaitingPassword {
+            hint: hint.clone(),
+            attempts: 0,
+        },
+        (
+            S::AwaitingCode { .. } | S::AwaitingPassword { .. } | S::AwaitingQr,
+            E::LoginSucceeded { user_id },
+        ) => S::LoggedIn { user_id: *user_id },
+        (S::LoggedOut | S::SessionInvalid, E::SessionRestored { user_id }) => {
             S::LoggedIn { user_id: *user_id }
         }
-        (S::LoggedOut | S::SessionInvalid, E::SessionRestored { user_id }) => S::LoggedIn { user_id: *user_id },
-        (S::LoggedIn { .. } | S::SessionInvalid | S::AwaitingCode { .. } | S::AwaitingPassword { .. } | S::AwaitingQr, E::Logout) => {
-            S::LoggedOut
-        }
+        (
+            S::LoggedIn { .. }
+            | S::SessionInvalid
+            | S::AwaitingCode { .. }
+            | S::AwaitingPassword { .. }
+            | S::AwaitingQr,
+            E::Logout,
+        ) => S::LoggedOut,
         _ => return Err(illegal()),
     })
 }
@@ -200,10 +247,28 @@ mod tests {
     fn full_phone_login_with_2fa() {
         let s = S::NeedApiCredentials;
         let s = transition(&s, E::CredentialsSaved).unwrap();
-        let s = transition(&s, E::PhoneSubmitted { phone: "+15551234567".into() }).unwrap();
-        assert_eq!(s, S::AwaitingCode { phone: "+1••••••••67".into(), attempts: 0 });
+        let s = transition(
+            &s,
+            E::PhoneSubmitted {
+                phone: "+15551234567".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            s,
+            S::AwaitingCode {
+                phone: "+1••••••••67".into(),
+                attempts: 0
+            }
+        );
         let s = transition(&s, E::CodeRejected).unwrap();
-        let s = transition(&s, E::PasswordRequired { hint: Some("pet".into()) }).unwrap();
+        let s = transition(
+            &s,
+            E::PasswordRequired {
+                hint: Some("pet".into()),
+            },
+        )
+        .unwrap();
         let s = transition(&s, E::PasswordRejected).unwrap();
         let s = transition(&s, E::LoginSucceeded { user_id: 42 }).unwrap();
         assert_eq!(s, S::LoggedIn { user_id: 42 });
@@ -213,14 +278,20 @@ mod tests {
     #[test]
     fn qr_login_and_illegal_transitions() {
         let s = transition(&S::LoggedOut, E::QrRequested).unwrap();
-        assert_eq!(transition(&s, E::LoginSucceeded { user_id: 1 }).unwrap(), S::LoggedIn { user_id: 1 });
+        assert_eq!(
+            transition(&s, E::LoginSucceeded { user_id: 1 }).unwrap(),
+            S::LoggedIn { user_id: 1 }
+        );
         assert!(transition(&S::LoggedOut, E::LoginSucceeded { user_id: 1 }).is_err());
         assert!(transition(&S::NeedApiCredentials, E::QrRequested).is_err());
     }
 
     #[test]
     fn network_errors_do_not_lose_login_progress() {
-        let s = S::AwaitingPassword { hint: None, attempts: 2 };
+        let s = S::AwaitingPassword {
+            hint: None,
+            attempts: 2,
+        };
         assert_eq!(transition(&s, E::NetworkError).unwrap(), s);
         let s = S::LoggedIn { user_id: 5 };
         assert_eq!(transition(&s, E::NetworkError).unwrap(), s);
@@ -230,17 +301,29 @@ mod tests {
     fn revoked_session_requires_new_login_but_keeps_credentials() {
         let s = transition(&S::LoggedIn { user_id: 9 }, E::SessionRevoked).unwrap();
         assert_eq!(s, S::SessionInvalid);
-        let s = transition(&s, E::PhoneSubmitted { phone: "+4915112345678".into() }).unwrap();
+        let s = transition(
+            &s,
+            E::PhoneSubmitted {
+                phone: "+4915112345678".into(),
+            },
+        )
+        .unwrap();
         assert!(matches!(s, S::AwaitingCode { .. }));
     }
 
     #[test]
     fn attempt_limit_enforced() {
-        let mut s = S::AwaitingCode { phone: "x".into(), attempts: 0 };
+        let mut s = S::AwaitingCode {
+            phone: "x".into(),
+            attempts: 0,
+        };
         for _ in 0..4 {
             s = transition(&s, E::CodeRejected).unwrap();
         }
-        assert_eq!(transition(&s, E::CodeRejected), Err(AuthError::TooManyAttempts));
+        assert_eq!(
+            transition(&s, E::CodeRejected),
+            Err(AuthError::TooManyAttempts)
+        );
     }
 
     #[test]
@@ -257,13 +340,18 @@ mod tests {
     fn session_persists_across_store_instances_and_clears_on_logout() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("session");
-        FileSessionStore::new(p.clone()).save(&Secret::new("blob")).unwrap();
+        FileSessionStore::new(p.clone())
+            .save(&Secret::new("blob"))
+            .unwrap();
         let reopened = FileSessionStore::new(p.clone());
         assert_eq!(reopened.load().unwrap().unwrap().expose(), "blob");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
         reopened.clear().unwrap();
         assert!(reopened.load().unwrap().is_none());

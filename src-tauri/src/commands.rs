@@ -127,14 +127,24 @@ fn spawn_job_monitor(state: &AppState, job_id: String, verify_sha: bool) {
             }) => {
                 let sha = if verify_sha {
                     let p = dpath.clone();
-                    match tokio::task::spawn_blocking(move || turbo_engine::hash::sha256_file_hex(&p)).await {
+                    match tokio::task::spawn_blocking(move || {
+                        turbo_engine::hash::sha256_file_hex(&p)
+                    })
+                    .await
+                    {
                         Ok(Ok(hex_hash)) => Some(hex_hash),
                         Ok(Err(e)) => {
-                            AppState::push_log_arc(&logs, &format!("ERROR computing SHA-256 for '{}': {e}", meta.filename));
+                            AppState::push_log_arc(
+                                &logs,
+                                &format!("ERROR computing SHA-256 for '{}': {e}", meta.filename),
+                            );
                             None
                         }
                         Err(e) => {
-                            AppState::push_log_arc(&logs, &format!("ERROR joining SHA-256 task for '{}': {e}", meta.filename));
+                            AppState::push_log_arc(
+                                &logs,
+                                &format!("ERROR joining SHA-256 task for '{}': {e}", meta.filename),
+                            );
                             None
                         }
                     }
@@ -168,7 +178,10 @@ fn spawn_job_monitor(state: &AppState, job_id: String, verify_sha: bool) {
                         Err(e) => {
                             AppState::push_log_arc(
                                 &logs,
-                                &format!("ERROR committing completed download (attempt {}): {e}", attempt + 1),
+                                &format!(
+                                    "ERROR committing completed download (attempt {}): {e}",
+                                    attempt + 1
+                                ),
                             );
                         }
                     }
@@ -256,7 +269,9 @@ async fn enqueue_internal(
 
     if start_paused {
         state.queue.add_paused(spec, source);
-        state.push_log(&format!("Restored paused task '{raw_name}' ({size} bytes)."));
+        state.push_log(&format!(
+            "Restored paused task '{raw_name}' ({size} bytes)."
+        ));
         return Ok(id);
     }
 
@@ -301,10 +316,16 @@ pub async fn dl_restore_pending(state: State<'_, AppState>) -> Result<usize, Str
         }
     }
     if restored > 0 {
-        state.push_log(&format!("Restored {restored} pending download(s) from SQLite."));
+        state.push_log(&format!(
+            "Restored {restored} pending download(s) from SQLite."
+        ));
     }
     if !failures.is_empty() {
-        let msg = format!("Failed to restore {} task(s): {}", failures.len(), failures.join("; "));
+        let msg = format!(
+            "Failed to restore {} task(s): {}",
+            failures.len(),
+            failures.join("; ")
+        );
         state.push_log(&format!("WARN: {msg}"));
         return Err(msg);
     }

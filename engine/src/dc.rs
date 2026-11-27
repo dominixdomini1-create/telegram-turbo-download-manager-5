@@ -61,7 +61,11 @@ impl DcManager {
         s.requests += 1;
         if ok {
             let ms = latency.as_secs_f64() * 1000.0;
-            s.avg_latency_ms = if s.avg_latency_ms == 0.0 { ms } else { s.avg_latency_ms * 0.8 + ms * 0.2 };
+            s.avg_latency_ms = if s.avg_latency_ms == 0.0 {
+                ms
+            } else {
+                s.avg_latency_ms * 0.8 + ms * 0.2
+            };
         } else {
             s.failures += 1;
         }

@@ -26,7 +26,12 @@ pub struct StdPartFile {
 
 impl StdPartFile {
     pub fn open(path: &Path, size: u64, fresh: bool) -> io::Result<Self> {
-        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
         if fresh {
             file.set_len(0)?;
         }

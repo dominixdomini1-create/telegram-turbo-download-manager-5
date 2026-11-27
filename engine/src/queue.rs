@@ -343,7 +343,10 @@ impl DownloadQueue {
     pub fn resume(&self, id: &str) -> bool {
         let Some(j) = self.job(id) else { return false };
         let _g = j.transition_lock.lock().unwrap();
-        let can = matches!(*j.status.borrow(), JobStatus::Paused | JobStatus::Failed { .. });
+        let can = matches!(
+            *j.status.borrow(),
+            JobStatus::Paused | JobStatus::Failed { .. }
+        );
         if can {
             self.spawn_job(j.clone());
         }
@@ -360,7 +363,12 @@ impl DownloadQueue {
     }
 
     pub fn progress(&self, id: &str) -> Option<Progress> {
-        self.job(id)?.progress.lock().unwrap().as_ref().map(|r| r.borrow().clone())
+        self.job(id)?
+            .progress
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|r| r.borrow().clone())
     }
 
     pub fn list_ids(&self) -> Vec<String> {
@@ -523,16 +531,22 @@ mod budget_tests {
                     return;
                 }
                 let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-                assert!(!rem.is_zero(), "Timed out waiting for {target} in-flight fetches (saw {})", self.in_flight.load(SeqCst));
+                assert!(
+                    !rem.is_zero(),
+                    "Timed out waiting for {target} in-flight fetches (saw {})",
+                    self.in_flight.load(SeqCst)
+                );
                 let _ = tokio::time::timeout(rem, notified).await;
             }
         }
-
     }
 
     #[async_trait::async_trait]
     impl ChunkSource for BarrierConcurrencySource {
-        async fn fetch(&self, req: &crate::source::ChunkRequest) -> Result<Vec<u8>, crate::source::FetchError> {
+        async fn fetch(
+            &self,
+            req: &crate::source::ChunkRequest,
+        ) -> Result<Vec<u8>, crate::source::FetchError> {
             let cur = self.in_flight.fetch_add(1, SeqCst) + 1;
             self.phase_peak.fetch_max(cur, SeqCst);
             self.entered.notify_waiters();
@@ -559,7 +573,13 @@ mod budget_tests {
 
         let mut cfg = EngineConfig::fixed_workers(4);
         cfg.progress_interval = Duration::from_millis(15);
-        let q = DownloadQueue::new(Engine::new(cfg), QueueConfig { max_concurrent: 3, global_workers: 4 });
+        let q = DownloadQueue::new(
+            Engine::new(cfg),
+            QueueConfig {
+                max_concurrent: 3,
+                global_workers: 4,
+            },
+        );
         let id = q.add(
             JobSpec {
                 id: "grow-exact-12".into(),
@@ -575,7 +595,10 @@ mod budget_tests {
         assert_eq!(src.phase_peak.load(SeqCst), 4);
 
         // Phase 2: raise global_workers 4 -> 12 while held; 8 new workers must spawn & reach 12 in-flight
-        q.reconfigure(QueueConfig { max_concurrent: 3, global_workers: 12 });
+        q.reconfigure(QueueConfig {
+            max_concurrent: 3,
+            global_workers: 12,
+        });
         src.wait_for_in_flight(12, Duration::from_secs(2)).await;
         assert_eq!(src.phase_peak.load(SeqCst), 12);
 
@@ -586,7 +609,11 @@ mod budget_tests {
     }
 
     /// Waits deterministically until `in_flight <= max_allowed` (timeout is deadlock guard only).
-    async fn wait_for_in_flight_at_most(src: &BarrierConcurrencySource, max_allowed: usize, timeout: Duration) {
+    async fn wait_for_in_flight_at_most(
+        src: &BarrierConcurrencySource,
+        max_allowed: usize,
+        timeout: Duration,
+    ) {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let notified = src.entered.notified();
@@ -640,7 +667,13 @@ mod budget_tests {
 
         let mut cfg = EngineConfig::fixed_workers(12);
         cfg.progress_interval = Duration::from_millis(10);
-        let q = DownloadQueue::new(Engine::new(cfg), QueueConfig { max_concurrent: 3, global_workers: 12 });
+        let q = DownloadQueue::new(
+            Engine::new(cfg),
+            QueueConfig {
+                max_concurrent: 3,
+                global_workers: 12,
+            },
+        );
         let id = q.add(
             JobSpec {
                 id: "shrink-exact-4".into(),
@@ -656,7 +689,10 @@ mod budget_tests {
         assert_eq!(src.phase_peak.load(SeqCst), 12);
 
         // Phase 2: shrink 12 -> 4, deterministically wait for engine progress to reflect workers_target <= 4
-        q.reconfigure(QueueConfig { max_concurrent: 3, global_workers: 4 });
+        q.reconfigure(QueueConfig {
+            max_concurrent: 3,
+            global_workers: 4,
+        });
         wait_for_progress(&q, &id, |p| p.workers_target <= 4, Duration::from_secs(3)).await;
 
         // Release barrier and wait deterministically until in-flight requests drain to <= 4
@@ -689,7 +725,13 @@ mod budget_tests {
         cfg.progress_interval = Duration::from_millis(10);
         cfg.adapt_interval = Duration::from_millis(25);
 
-        let q = DownloadQueue::new(Engine::new(cfg), QueueConfig { max_concurrent: 3, global_workers: 4 });
+        let q = DownloadQueue::new(
+            Engine::new(cfg),
+            QueueConfig {
+                max_concurrent: 3,
+                global_workers: 4,
+            },
+        );
         let id = q.add(
             JobSpec {
                 id: "adaptive-grow".into(),
@@ -705,7 +747,10 @@ mod budget_tests {
         assert!(src.phase_peak.load(SeqCst) <= 4);
 
         // Raise global_workers 4 -> 12 and wait deterministically for target & actual fetches > 4
-        q.reconfigure(QueueConfig { max_concurrent: 3, global_workers: 12 });
+        q.reconfigure(QueueConfig {
+            max_concurrent: 3,
+            global_workers: 12,
+        });
         wait_for_progress(&q, &id, |p| p.workers_target > 4, Duration::from_secs(5)).await;
         src.wait_for_in_flight(5, Duration::from_secs(5)).await;
 
