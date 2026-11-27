@@ -186,22 +186,26 @@ impl ChunkSource for MockSource {
         }
 
         let len = (self.cfg.size.saturating_sub(req.offset)).min(req.limit as u64) as usize;
-        let mut cost = self.cfg.latency;
-        if let Some(bps) = self.cfg.per_conn_bps {
-            cost += Duration::from_secs_f64(len as f64 / bps as f64);
-        }
+        let now = Instant::now();
+        let per_conn = self
+            .cfg
+            .per_conn_bps
+            .map(|bps| Duration::from_secs_f64(len as f64 / bps as f64))
+            .unwrap_or(Duration::ZERO);
+        let mut transfer_done = now + per_conn;
         if let Some(bps) = self.cfg.link_bps {
             // Reserve a slot on the shared link; all connections share `bps` in total.
             let tx = Duration::from_secs_f64(len as f64 / bps as f64);
             let mut free = self.link_free_at.lock().await;
-            let start = (*free).max(Instant::now());
-            *free = start + tx;
+            let start = (*free).max(now);
             let finish = start + tx;
+            *free = finish;
             drop(free);
-            tokio::time::sleep_until(tokio::time::Instant::from_std(finish)).await;
+            transfer_done = transfer_done.max(finish);
         }
-        if cost > Duration::ZERO {
-            tokio::time::sleep(cost).await;
+        let done_at = transfer_done + self.cfg.latency;
+        if done_at > now {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(done_at)).await;
         }
         let mut out = vec![0u8; len];
         fill(self.cfg.seed, req.offset, &mut out);

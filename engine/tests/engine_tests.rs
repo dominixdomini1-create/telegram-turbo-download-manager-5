@@ -680,7 +680,8 @@ async fn adaptive_controller_ramps_up_on_a_per_connection_limited_link() {
         min_workers: 1,
         start_workers: 2,
         max_workers: 12,
-        adapt_interval: Duration::from_millis(1200),
+        manifest_interval: Duration::from_millis(250),
+        adapt_interval: Duration::from_millis(1500),
         progress_interval: Duration::from_millis(100),
         ..cfg(2)
     };
