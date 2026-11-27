@@ -1,0 +1,56 @@
+name: Windows 11 x64 Release Candidate CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  verify-and-build-windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Gate A — Rust Format Check
+        run: cargo fmt --all -- --check
+
+      - name: Gate A — Rust Clippy (Workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Gate B — Run turbo-engine Unit, Adaptive & Crash-Recovery Tests
+        run: cargo test -p turbo-engine --all-targets -- --nocapture
+
+      - name: Gate C — Cargo Workspace Check (Windows x64 MSVC)
+        run: cargo check --workspace --target x86_64-pc-windows-msvc
+
+      - name: Gate A/C — Frontend Install & Production Build
+        run: |
+          if (Test-Path package-lock.json) { npm ci } else { npm install }
+          npm run build
+
+      - name: Gate C — Build Tauri 2 Windows 11 x64 MSI & NSIS Installers
+        run: npx tauri build --target x86_64-pc-windows-msvc
+
+      - name: Gate C — Verify Non-Empty Windows Installers & Generate SHA-256
+        shell: pwsh
+        run: |
+          $msi = Get-ChildItem "target\x86_64-pc-windows-msvc\release\bundle\msi\*.msi" -ErrorAction Stop
+          $exe = Get-ChildItem "target\x86_64-pc-windows-msvc\release\bundle\nsis\*.exe" -ErrorAction Stop
+          if ($msi.Length -eq 0 -or $exe.Length -eq 0) { throw "Empty installer artifact" }
+          Get-FileHash -Algorithm SHA256 $msi.FullName, $exe.FullName | Format-Table -AutoSize
+
+      - name: Upload Windows 11 x64 Release Candidate Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Telegram-Turbo-Download-Manager-V10-RC-Windows-x64
+          if-no-files-found: error
+          path: |
+            target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+            target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
