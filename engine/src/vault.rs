@@ -8,10 +8,10 @@ use std::path::Path;
 #[cfg(windows)]
 pub fn protect_bytes(plain: &[u8]) -> io::Result<Vec<u8>> {
     use std::ptr;
+    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
         CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
-    use windows_sys::Win32::System::Memory::LocalFree;
 
     let in_blob = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(plain.len())
@@ -47,10 +47,10 @@ pub fn protect_bytes(plain: &[u8]) -> io::Result<Vec<u8>> {
 #[cfg(windows)]
 pub fn unprotect_bytes(cipher: &[u8]) -> io::Result<Vec<u8>> {
     use std::ptr;
+    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
         CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
-    use windows_sys::Win32::System::Memory::LocalFree;
 
     let in_blob = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(cipher.len())

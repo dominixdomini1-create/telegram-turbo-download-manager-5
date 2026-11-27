@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Least-privilege default desktop capability","local":true,"windows":["main"],"permissions":["core:default","dialog:allow-open","notification:default"]}}
