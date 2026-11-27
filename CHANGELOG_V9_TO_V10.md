@@ -1,0 +1,7 @@
+# Changelog — V9 to V10 Release Candidate (Source Stabilization)
+
+1. **`V9-ADAPT-01` (`engine/src/adaptive.rs`):** Separated `external_budget` from `safety_ceiling` and added `pending_external_max`. Budget increases received during `Phase::Cooldown` are deferred until cooldown expires (preserving FloodWait safety), then trigger gradual `Probing` up to `external_budget`. Added deterministic zero-sleep regression test `cooldown_defers_external_budget_increase_then_probes_gradually`.
+2. **`V9-TEST-01` (`engine/src/queue.rs`):** Replaced fixed 40ms/50ms sleeps in `live_engine_shrinks_deterministically_from_12_to_post_drain_peak_4` with deterministic `wait_for_progress` + `wait_for_in_flight_at_most` synchronization.
+3. **`V9-TEST-02` (`engine/src/queue.rs`):** Replaced fixed 120ms sleep in `live_adaptive_mode_grows_above_4_and_completes_within_12` with deterministic progress-watch & in-flight synchronization.
+4. **`V9-WARN-01` (`engine/src/telegram.rs`):** Removed unused `Downloadable` import from `use grammers_client::types::{Chat, Media};`.
+5. **Release Engineering & Manuals:** Updated `.github/workflows/windows-x64-release.yml` with `cargo fmt`, `cargo clippy`, `cargo test`, `cargo check`, `npm ci`/`npm run build`, `npx tauri build`, and artifact verification; added `USER_MANUAL_AR.md`, `USER_MANUAL_EN.md`, `INSTALLATION_AND_BUILD_GUIDE.md`, `KNOWN_LIMITATIONS.md`, `TEST_AND_GATE_STATUS_REPORT.md`, `SECURITY_AUDIT_V10.md`, `DEPENDENCY_LICENSE_INVENTORY.md`, and `BENCHMARK_PLAN_AND_TEMPLATE.md`.

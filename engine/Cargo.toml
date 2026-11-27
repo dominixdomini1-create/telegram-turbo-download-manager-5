@@ -1,0 +1,40 @@
+[package]
+name = "turbo-engine"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Crash-safe, adaptive parallel chunk Telegram MTProto download engine (Candidate C foundation + grammers + DPAPI + streaming SHA-256)"
+rust-version = "1.80"
+
+[lib]
+name = "turbo_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "turbo-sim"
+path = "src/bin/turbo-sim.rs"
+
+[dependencies]
+async-trait = "0.1"
+crc32fast = "1.4"
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+
+# Real Telegram MTProto client (MIT / Apache-2.0 — zero AGPL-3.0 contamination)
+grammers-client = "0.7"
+grammers-session = "0.7"
+grammers-tl-types = "0.7"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+] }
+
+[dev-dependencies]
+tempfile = "3.15"

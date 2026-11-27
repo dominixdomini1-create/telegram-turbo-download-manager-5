@@ -1,0 +1,76 @@
+@import "tailwindcss";
+
+@theme inline {
+  --color-bg: var(--c-bg);
+  --color-panel: var(--c-panel);
+  --color-panel2: var(--c-panel2);
+  --color-line: var(--c-line);
+  --color-fg: var(--c-fg);
+  --color-mute: var(--c-mute);
+  --color-accent: var(--c-accent);
+  --color-accent-fg: var(--c-accent-fg);
+  --color-ok: var(--c-ok);
+  --color-warn: var(--c-warn);
+  --color-bad: var(--c-bad);
+  --font-sans: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, Tahoma, "Noto Sans Arabic", sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", ui-monospace, monospace;
+}
+
+:root {
+  --c-bg: #f3f5f9;
+  --c-panel: #ffffff;
+  --c-panel2: #eef1f6;
+  --c-line: #d9dfe9;
+  --c-fg: #101828;
+  --c-mute: #5b6578;
+  --c-accent: #0a84d6;
+  --c-accent-fg: #ffffff;
+  --c-ok: #139a5b;
+  --c-warn: #b7791f;
+  --c-bad: #d1384b;
+}
+.dark {
+  --c-bg: #0b1220;
+  --c-panel: #111a2c;
+  --c-panel2: #172238;
+  --c-line: #243149;
+  --c-fg: #e6ecf5;
+  --c-mute: #8b98ae;
+  --c-accent: #3aa6f0;
+  --c-accent-fg: #04121f;
+  --c-ok: #34c98a;
+  --c-warn: #e5b04a;
+  --c-bad: #f0697b;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+body {
+  background: var(--c-bg);
+  color: var(--c-fg);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--c-line);
+  border-radius: 8px;
+}
+.num {
+  font-variant-numeric: tabular-nums;
+  direction: ltr;
+  unicode-bidi: isolate;
+  display: inline-block;
+}
+button:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--c-accent);
+  outline-offset: 1px;
+}
