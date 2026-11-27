@@ -59,6 +59,7 @@ impl BudgetState {
     /// - Every active job gets at least 1 worker
     /// - `sum(caps) == global_workers` whenever `active_caps.len() >= 1`
     /// - First `rem` jobs get `base + 1`, rest get `base` (zero wasted workers)
+    ///
     /// Strictly enforces `sum(caps) == self.global_workers` at all times:
     /// - When `global_workers >= n`: distributes evenly (`base + (idx < rem)`), every job gets >= 1.
     /// - When `global_workers < n`: oldest `global_workers` active jobs keep 1 worker each while
@@ -718,12 +719,14 @@ mod budget_tests {
         let dir = tempfile::tempdir().unwrap();
         let (src, _gate_tx) = BarrierConcurrencySource::new(Duration::from_millis(15));
 
-        let mut cfg = EngineConfig::default();
-        cfg.adaptive = true;
-        cfg.start_workers = 2;
-        cfg.max_workers = 4;
-        cfg.progress_interval = Duration::from_millis(10);
-        cfg.adapt_interval = Duration::from_millis(25);
+        let cfg = EngineConfig {
+            adaptive: true,
+            start_workers: 2,
+            max_workers: 4,
+            progress_interval: Duration::from_millis(10),
+            adapt_interval: Duration::from_millis(25),
+            ..EngineConfig::default()
+        };
 
         let q = DownloadQueue::new(
             Engine::new(cfg),

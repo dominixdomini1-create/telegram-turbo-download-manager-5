@@ -653,7 +653,7 @@ fn writer_loop(
     }
 }
 
-fn spawn_ticker(
+struct TickerCtx {
     cfg: EngineConfig,
     sh: Arc<Shared>,
     state: Arc<watch::Sender<RunState>>,
@@ -663,7 +663,20 @@ fn spawn_ticker(
     plan: ChunkPlan,
     already_bytes: u64,
     controller: Arc<Mutex<AdaptiveController>>,
-) -> JoinHandle<()> {
+}
+
+fn spawn_ticker(ctx: TickerCtx) -> JoinHandle<()> {
+    let TickerCtx {
+        cfg,
+        sh,
+        state,
+        ptx,
+        target_tx,
+        cap_rx,
+        plan,
+        already_bytes,
+        controller,
+    } = ctx;
     tokio::spawn(async move {
         let started = Instant::now();
         let mut tick = tokio::time::interval(cfg.progress_interval);
@@ -845,17 +858,17 @@ async fn run(
             writer_loop(pf, rx, plan, manifest, mpath, sh, interval)
         })
     };
-    let ticker = spawn_ticker(
-        cfg.clone(),
-        sh.clone(),
-        state.clone(),
-        ptx.clone(),
-        target_tx.clone(),
-        cap_rx.clone(),
+    let ticker = spawn_ticker(TickerCtx {
+        cfg: cfg.clone(),
+        sh: sh.clone(),
+        state: state.clone(),
+        ptx: ptx.clone(),
+        target_tx: target_tx.clone(),
+        cap_rx: cap_rx.clone(),
         plan,
         already_bytes,
-        controller.clone(),
-    );
+        controller: controller.clone(),
+    });
 
     let ctx = Arc::new(Ctx {
         cfg: cfg.clone(),

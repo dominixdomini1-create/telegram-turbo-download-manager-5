@@ -286,7 +286,7 @@ async fn file_migrate_authorizes_dc_once_across_many_workers() {
         "authorization must be imported exactly once"
     );
     assert_eq!(rep.migrations, 1);
-    assert!(rep.dc_stats.get(&4).map_or(false, |s| s.requests > 0));
+    assert!(rep.dc_stats.get(&4).is_some_and(|s| s.requests > 0));
     assert!(verify_file(&sp.dest, 8, size).unwrap());
 }
 

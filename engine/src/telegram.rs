@@ -59,7 +59,7 @@ pub enum LiveAuthState {
 enum PendingLogin {
     None,
     Code(grammers_client::types::LoginToken),
-    Password(grammers_client::types::PasswordToken),
+    Password(Box<grammers_client::types::PasswordToken>),
 }
 
 pub struct TelegramSessionManager {
@@ -217,7 +217,7 @@ impl TelegramSessionManager {
             }
             Err(SignInError::PasswordRequired(pwd_token)) => {
                 let hint = pwd_token.hint().unwrap_or("").to_string();
-                *guard = PendingLogin::Password(pwd_token);
+                *guard = PendingLogin::Password(Box::new(pwd_token));
                 drop(guard);
                 let st = LiveAuthState::AwaitingPassword { hint };
                 *self.state.lock().await = st.clone();
@@ -247,7 +247,7 @@ impl TelegramSessionManager {
             *self.state.lock().await = LiveAuthState::Disconnected;
             return Err("No pending 2FA password token; please restart login.".into());
         };
-        match client.check_password(pwd_token, password).await {
+        match client.check_password(*pwd_token, password).await {
             Ok(user) => {
                 self.persist_session(&client).await?;
                 let st = LiveAuthState::Ready {

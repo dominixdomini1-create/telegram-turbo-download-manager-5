@@ -73,7 +73,7 @@ fn kill_9_mid_download_then_resume_completes_with_correct_bytes() {
         .expect("manifest survives the crash")
         .done
         .len() as u64;
-    assert!(recorded >= 20 && recorded < CHUNKS, "recorded={recorded}");
+    assert!((20..CHUNKS).contains(&recorded), "recorded={recorded}");
 
     let mut args = base_args(&dest);
     args.extend(["--link-mbps", "200"].map(String::from));
