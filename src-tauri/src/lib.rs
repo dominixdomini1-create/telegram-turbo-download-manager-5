@@ -31,11 +31,16 @@ pub fn run() {
             commands::dl_restore_pending,
             commands::dl_pause,
             commands::dl_resume,
+            commands::dl_pause_all,
+            commands::dl_resume_all,
+            commands::dl_cancel_all,
             commands::dl_cancel,
             commands::dl_remove,
+            commands::dl_clear_history,
             commands::dl_snapshot,
             commands::get_settings,
             commands::update_settings,
+            commands::sys_open_folder,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Telegram Turbo Download Manager");

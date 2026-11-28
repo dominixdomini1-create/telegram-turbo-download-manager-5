@@ -1,14 +1,18 @@
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
+use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tauri::State;
+use turbo_engine::chunk::is_supported_chunk_size;
 use turbo_engine::queue::{JobStatus, QueueConfig};
-use turbo_engine::telegram::{ChatSummary, LiveAuthState, MediaItem};
+use turbo_engine::telegram::{ChatsResponse, LiveAuthState, MediaPage};
 use turbo_engine::JobSpec;
 use uuid::Uuid;
 
 use crate::db::{AppSettings, HistoryRecord, PersistedTask};
-use crate::state::{validate_restored_path, AppState, EngineSnapshot, JobMeta};
+use crate::state::{
+    build_engine_config, validate_restored_path, AppState, EngineSnapshot, JobMeta,
+};
 
 #[tauri::command]
 pub async fn auth_status(state: State<'_, AppState>) -> Result<LiveAuthState, String> {
@@ -24,7 +28,7 @@ pub async fn auth_restore(
     api_id: i32,
     api_hash: String,
 ) -> Result<LiveAuthState, String> {
-    state.push_log("Connecting to Telegram MTProto and restoring DPAPI session...");
+    state.push_log("INFO: Connecting to Telegram MTProto and restoring DPAPI session...");
     let st = state.tg.connect_and_restore(api_id, api_hash).await?;
     if let Some(warn) = state.tg.take_warning().await {
         state.push_log(&format!("WARN: {warn}"));
@@ -39,7 +43,7 @@ pub async fn auth_request_code(
     api_hash: String,
     phone: String,
 ) -> Result<LiveAuthState, String> {
-    state.push_log("Requesting Telegram login code...");
+    state.push_log("INFO: Requesting Telegram login code...");
     state.tg.request_login_code(api_id, api_hash, phone).await
 }
 
@@ -48,7 +52,7 @@ pub async fn auth_verify_code(
     state: State<'_, AppState>,
     code: String,
 ) -> Result<LiveAuthState, String> {
-    state.push_log("Verifying login code...");
+    state.push_log("INFO: Verifying login code...");
     state.tg.sign_in_code(&code).await
 }
 
@@ -57,13 +61,13 @@ pub async fn auth_verify_2fa(
     state: State<'_, AppState>,
     password: String,
 ) -> Result<LiveAuthState, String> {
-    state.push_log("Verifying 2FA SRP password...");
+    state.push_log("INFO: Verifying 2FA SRP password...");
     state.tg.verify_2fa_password(&password).await
 }
 
 #[tauri::command]
 pub async fn auth_logout(state: State<'_, AppState>) -> Result<(), String> {
-    state.push_log("Signing out and wiping DPAPI session vault.");
+    state.push_log("INFO: Signing out and wiping DPAPI session vault.");
     state.tg.logout().await
 }
 
@@ -71,8 +75,28 @@ pub async fn auth_logout(state: State<'_, AppState>) -> Result<(), String> {
 pub async fn tg_list_chats(
     state: State<'_, AppState>,
     limit: Option<usize>,
-) -> Result<Vec<ChatSummary>, String> {
-    state.tg.list_chats(limit.unwrap_or(50).min(200)).await
+    force_refresh: Option<bool>,
+) -> Result<ChatsResponse, String> {
+    let force = force_refresh.unwrap_or(false);
+    let res = state
+        .tg
+        .list_chats(limit.unwrap_or(100).min(200), force)
+        .await;
+    match &res {
+        Ok(r) => {
+            if let Some(ref w) = r.warning {
+                state.push_log(&format!("WARN: {w}"));
+            } else {
+                state.push_log(&format!(
+                    "DEBUG: Loaded {} Telegram chat(s) (from_cache={}).",
+                    r.chats.len(),
+                    r.from_cache
+                ));
+            }
+        }
+        Err(e) => state.push_log(&format!("WARN: tg_list_chats failed: {e}")),
+    }
+    res
 }
 
 #[tauri::command]
@@ -80,11 +104,22 @@ pub async fn tg_list_media(
     state: State<'_, AppState>,
     chat_id: i64,
     limit: Option<usize>,
-) -> Result<Vec<MediaItem>, String> {
-    state
+    offset_id: Option<i32>,
+) -> Result<MediaPage, String> {
+    let res = state
         .tg
-        .list_media(chat_id, limit.unwrap_or(50).min(200))
-        .await
+        .list_media(chat_id, limit.unwrap_or(50).min(200), offset_id)
+        .await;
+    match &res {
+        Ok(page) => state.push_log(&format!(
+            "DEBUG: Loaded {} downloadable item(s) for chat {chat_id} (scanned={}, has_more={}).",
+            page.items.len(),
+            page.scanned_messages,
+            page.has_more
+        )),
+        Err(e) => state.push_log(&format!("WARN: tg_list_media({chat_id}) failed: {e}")),
+    }
+    res
 }
 
 /// Centralized, idempotent completion monitor.
@@ -188,6 +223,10 @@ fn spawn_job_monitor(state: &AppState, job_id: String, verify_sha: bool) {
                 }
                 if committed {
                     AppState::release_path_arc(&reserved, &dpath);
+                    AppState::push_log_arc(
+                        &logs,
+                        &format!("INFO: Completed download '{}'.", rec.filename),
+                    );
                 }
             }
             Some(JobStatus::Paused) => {
@@ -195,7 +234,17 @@ fn spawn_job_monitor(state: &AppState, job_id: String, verify_sha: bool) {
                     AppState::push_log_arc(&logs, &format!("ERROR persisting paused state: {e}"));
                 }
             }
-            Some(JobStatus::Failed { .. }) => {
+            Some(JobStatus::Failed {
+                ref code,
+                ref message,
+            }) => {
+                AppState::push_log_arc(
+                    &logs,
+                    &format!(
+                        "ERROR download '{}' failed ({code}): {message}",
+                        meta.filename
+                    ),
+                );
                 if let Err(e) = db.update_task_state(&job_id, "failed") {
                     AppState::push_log_arc(&logs, &format!("ERROR persisting failed state: {e}"));
                 }
@@ -216,6 +265,7 @@ async fn enqueue_internal(
     state: &AppState,
     existing_id: Option<String>,
     existing_dest: Option<PathBuf>,
+    existing_chunk_size: Option<u64>,
     start_paused: bool,
     chat_id: i64,
     message_id: i32,
@@ -233,6 +283,16 @@ async fn enqueue_internal(
         }
         None => state.reserve_destination(&base_dir, &raw_name)?,
     };
+
+    let task_chunk_size = existing_chunk_size
+        .filter(|&c| is_supported_chunk_size(c))
+        .unwrap_or_else(|| {
+            if is_supported_chunk_size(settings.chunk_size_bytes) {
+                settings.chunk_size_bytes
+            } else {
+                turbo_engine::chunk::CHUNK_SIZE_512K
+            }
+        });
 
     let id = existing_id.unwrap_or_else(|| Uuid::new_v4().to_string());
     let source_id = format!("tg:{chat_id}:{message_id}");
@@ -252,6 +312,7 @@ async fn enqueue_internal(
         filename: raw_name.clone(),
         dest_path: dest_str.clone(),
         size_bytes: size,
+        chunk_size: task_chunk_size,
         state: initial_state.into(),
     }) {
         AppState::release_path_arc(&state.reserved_paths, &dest);
@@ -261,22 +322,31 @@ async fn enqueue_internal(
     state.meta.lock().unwrap().insert(
         id.clone(),
         JobMeta {
+            chat_id,
+            message_id,
             filename: raw_name.clone(),
             dest_path: dest_str,
             size_bytes: size,
+            chunk_size: task_chunk_size,
         },
     );
 
     if start_paused {
-        state.queue.add_paused(spec, source);
+        state
+            .queue
+            .add_paused_with_chunk_size(spec, source, Some(task_chunk_size));
         state.push_log(&format!(
-            "Restored paused task '{raw_name}' ({size} bytes)."
+            "INFO: Restored paused task '{raw_name}' ({size} bytes, chunk={task_chunk_size} B)."
         ));
         return Ok(id);
     }
 
-    state.queue.add(spec, source);
-    state.push_log(&format!("Enqueued download '{raw_name}' ({size} bytes)."));
+    state
+        .queue
+        .add_with_chunk_size(spec, source, Some(task_chunk_size));
+    state.push_log(&format!(
+        "INFO: Enqueued download '{raw_name}' ({size} bytes, chunk={task_chunk_size} B)."
+    ));
     spawn_job_monitor(state, id.clone(), settings.verify_sha256);
 
     Ok(id)
@@ -288,11 +358,12 @@ pub async fn dl_enqueue(
     chat_id: i64,
     message_id: i32,
 ) -> Result<String, String> {
-    enqueue_internal(&state, None, None, false, chat_id, message_id).await
+    enqueue_internal(&state, None, None, None, false, chat_id, message_id).await
 }
 
 #[tauri::command]
 pub async fn dl_restore_pending(state: State<'_, AppState>) -> Result<usize, String> {
+    let settings = state.db.load_settings()?;
     let pending = state.db.list_pending_tasks()?;
     let mut restored = 0usize;
     let mut failures = Vec::new();
@@ -300,11 +371,13 @@ pub async fn dl_restore_pending(state: State<'_, AppState>) -> Result<usize, Str
         if state.queue.status(&t.id).is_some() {
             continue;
         }
-        let start_paused = t.state == "paused" || t.state == "failed";
+        // Respect `auto_resume`: if disabled, restore pending tasks in paused state so user can resume manually.
+        let start_paused = !settings.auto_resume || t.state == "paused" || t.state == "failed";
         match enqueue_internal(
             &state,
             Some(t.id.clone()),
             Some(PathBuf::from(&t.dest_path)),
+            Some(t.chunk_size),
             start_paused,
             t.chat_id,
             t.message_id,
@@ -317,7 +390,8 @@ pub async fn dl_restore_pending(state: State<'_, AppState>) -> Result<usize, Str
     }
     if restored > 0 {
         state.push_log(&format!(
-            "Restored {restored} pending download(s) from SQLite."
+            "INFO: Restored {restored} pending download(s) from SQLite (auto_resume={}).",
+            settings.auto_resume
         ));
     }
     if !failures.is_empty() {
@@ -358,6 +432,88 @@ pub fn dl_resume(state: State<'_, AppState>, id: String) -> Result<bool, String>
     Ok(ok)
 }
 
+#[tauri::command]
+pub fn dl_pause_all(state: State<'_, AppState>) -> Result<usize, String> {
+    let mut paused = 0usize;
+    for id in state.queue.list_ids() {
+        if matches!(
+            state.queue.status(&id),
+            Some(JobStatus::Running | JobStatus::Queued)
+        ) {
+            state.queue.pause(&id);
+            let _ = state.db.update_task_state(&id, "paused");
+            paused += 1;
+        }
+    }
+    if paused > 0 {
+        state.push_log(&format!("INFO: Paused {paused} active/queued download(s)."));
+    }
+    Ok(paused)
+}
+
+#[tauri::command]
+pub fn dl_resume_all(state: State<'_, AppState>) -> Result<usize, String> {
+    let settings = state.db.load_settings()?;
+    let mut resumed = 0usize;
+    for id in state.queue.list_ids() {
+        let st = state.queue.status(&id);
+        if matches!(st, Some(JobStatus::Paused | JobStatus::Failed { .. })) {
+            let prev = match st {
+                Some(JobStatus::Failed { .. }) => "failed",
+                _ => "paused",
+            };
+            if state.db.update_task_state(&id, "queued").is_ok() {
+                if state.queue.resume(&id) {
+                    spawn_job_monitor(&state, id, settings.verify_sha256);
+                    resumed += 1;
+                } else {
+                    let _ = state.db.update_task_state(&id, prev);
+                }
+            }
+        }
+    }
+    if resumed > 0 {
+        state.push_log(&format!(
+            "INFO: Resumed {resumed} paused/failed download(s)."
+        ));
+    }
+    Ok(resumed)
+}
+
+#[tauri::command]
+pub async fn dl_cancel_all(state: State<'_, AppState>) -> Result<usize, String> {
+    let ids: Vec<String> = state
+        .queue
+        .list_ids()
+        .into_iter()
+        .filter(|id| {
+            matches!(
+                state.queue.status(id),
+                Some(
+                    JobStatus::Queued
+                        | JobStatus::Running
+                        | JobStatus::Paused
+                        | JobStatus::Failed { .. }
+                )
+            )
+        })
+        .collect();
+    for id in &ids {
+        state.queue.cancel(id);
+    }
+    for id in &ids {
+        let _ = state.queue.wait(id).await;
+        if let Some(m) = state.meta.lock().unwrap().get(id) {
+            AppState::release_path_arc(&state.reserved_paths, &PathBuf::from(&m.dest_path));
+        }
+        let _ = state.db.delete_task(id);
+    }
+    if !ids.is_empty() {
+        state.push_log(&format!("INFO: Cancelled {} download(s).", ids.len()));
+    }
+    Ok(ids.len())
+}
+
 /// Awaits terminal engine cancellation BEFORE releasing the destination reservation or deleting the DB row (V4-HIGH-03 fixed).
 #[tauri::command]
 pub async fn dl_cancel(state: State<'_, AppState>, id: String) -> Result<(), String> {
@@ -383,8 +539,17 @@ pub async fn dl_remove(state: State<'_, AppState>, id: String) -> Result<bool, S
 }
 
 #[tauri::command]
-pub fn dl_snapshot(state: State<'_, AppState>) -> EngineSnapshot {
-    state.snapshot()
+pub fn dl_clear_history(state: State<'_, AppState>) -> Result<usize, String> {
+    let deleted = state.db.clear_history()?;
+    state.push_log(&format!(
+        "INFO: Cleared {deleted} completed history record(s)."
+    ));
+    Ok(deleted)
+}
+
+#[tauri::command]
+pub async fn dl_snapshot(state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
+    Ok(state.snapshot().await)
 }
 
 #[tauri::command]
@@ -392,24 +557,141 @@ pub fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
     state.db.load_settings()
 }
 
+fn validate_settings(s: &AppSettings) -> Result<AppSettings, String> {
+    let dir = s.download_dir.trim();
+    if dir.is_empty() {
+        return Err("Download destination folder cannot be empty.".into());
+    }
+    if !(1..=8).contains(&s.max_concurrent) {
+        return Err("Concurrent downloads must be between 1 and 8.".into());
+    }
+    if !(1..=32).contains(&s.global_workers) {
+        return Err("Global worker budget must be between 1 and 32.".into());
+    }
+    if !is_supported_chunk_size(s.chunk_size_bytes) {
+        return Err(format!(
+            "Unsupported chunk size {} bytes. Allowed values: 262144 (256 KiB), 524288 (512 KiB), 1048576 (1 MiB).",
+            s.chunk_size_bytes
+        ));
+    }
+    if s.worker_mode != "adaptive" && s.worker_mode != "fixed" {
+        return Err("Worker mode must be either 'adaptive' or 'fixed'.".into());
+    }
+    if !(1..=32).contains(&s.fixed_workers) {
+        return Err("Fixed worker count must be between 1 and 32.".into());
+    }
+    if s.adaptive_min_workers == 0 || s.adaptive_max_workers == 0 || s.adaptive_max_workers > 32 {
+        return Err("Adaptive worker bounds must be between 1 and 32.".into());
+    }
+    if s.adaptive_min_workers > s.adaptive_max_workers {
+        return Err("Adaptive minimum workers cannot exceed adaptive maximum workers.".into());
+    }
+    if s.max_retries > 20 {
+        return Err("Max retries per chunk must be between 0 and 20.".into());
+    }
+    if s.language != "ar" && s.language != "en" {
+        return Err("Language must be 'ar' or 'en'.".into());
+    }
+    if s.theme != "dark" && s.theme != "light" {
+        return Err("Theme must be 'dark' or 'light'.".into());
+    }
+    if !matches!(s.log_level.as_str(), "error" | "warn" | "info" | "debug") {
+        return Err("Log level must be 'error', 'warn', 'info', or 'debug'.".into());
+    }
+    Ok(AppSettings {
+        download_dir: dir.to_string(),
+        ..s.clone()
+    })
+}
+
 #[tauri::command]
 pub fn update_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    if settings.download_dir.trim().is_empty() {
-        return Err("download_dir cannot be empty".into());
-    }
-    let bounded = AppSettings {
-        max_concurrent: settings.max_concurrent.clamp(1, 8),
-        global_workers: settings.global_workers.clamp(1, 32),
-        ..settings
-    };
-    state.db.save_settings(&bounded)?;
+    let validated = validate_settings(&settings)?;
+    state.db.save_settings(&validated)?;
+    state.set_log_level(&validated.log_level);
+    state
+        .queue
+        .update_engine_config(build_engine_config(&validated));
     state.queue.reconfigure(QueueConfig {
-        max_concurrent: bounded.max_concurrent,
-        global_workers: bounded.global_workers,
+        max_concurrent: validated.max_concurrent,
+        global_workers: validated.global_workers,
     });
-    state.push_log("Settings updated, persisted to SQLite, and applied to shared WorkerBudgetGate (admission limits apply immediately; active jobs drain cleanly).");
-    Ok(bounded)
+    state.push_log(&format!(
+        "INFO: Settings updated (chunk={} KiB, mode={}, global_workers={}, max_concurrent={}, retries={}). New chunk size applies to new downloads only.",
+        validated.chunk_size_bytes / 1024,
+        validated.worker_mode,
+        validated.global_workers,
+        validated.max_concurrent,
+        validated.max_retries
+    ));
+    Ok(validated)
+}
+
+/// Reveals a downloaded file or its containing folder in the OS file explorer without invoking a shell.
+#[tauri::command]
+pub fn sys_open_folder(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let target = PathBuf::from(path.trim());
+    if target.as_os_str().is_empty()
+        || target
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("Invalid file path.".into());
+    }
+    let resolved = if target.exists() {
+        target
+    } else if let Some(parent) = target.parent().filter(|p| p.exists()) {
+        parent.to_path_buf()
+    } else {
+        let settings = state.db.load_settings()?;
+        let fallback = PathBuf::from(settings.download_dir);
+        if fallback.exists() {
+            fallback
+        } else {
+            return Err("File and download folder do not exist on disk.".into());
+        }
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("explorer.exe");
+        if resolved.is_file() {
+            cmd.arg(format!("/select,{}", resolved.display()));
+        } else {
+            cmd.arg(&resolved);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("Failed opening File Explorer: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("open");
+        if resolved.is_file() {
+            cmd.arg("-R").arg(&resolved);
+        } else {
+            cmd.arg(&resolved);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("Failed opening Finder: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = if resolved.is_file() {
+            resolved.parent().unwrap_or(&resolved)
+        } else {
+            resolved.as_path()
+        };
+        Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("Failed opening file manager: {e}"))?;
+        Ok(())
+    }
 }

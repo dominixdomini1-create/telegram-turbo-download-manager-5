@@ -738,3 +738,180 @@ async fn parked_workers_do_not_hang_job_completion() {
     completed(r.expect("job hung with parked workers"));
     assert!(verify_file(&sp.dest, 25, size).unwrap());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn downloads_verify_exact_bytes_across_256k_512k_and_1m_chunk_sizes() {
+    use turbo_engine::chunk::{CHUNK_SIZE_1M, CHUNK_SIZE_256K, CHUNK_SIZE_512K};
+
+    let dir = tempfile::tempdir().unwrap();
+    let test_sizes: [u64; 4] = [0, 777, 2 * MIB, 3 * MIB + 19_321];
+    for (ci, chunk_size) in [CHUNK_SIZE_256K, CHUNK_SIZE_512K, CHUNK_SIZE_1M]
+        .into_iter()
+        .enumerate()
+    {
+        for (si, &size) in test_sizes.iter().enumerate() {
+            let seed = 100 + (ci as u64) * 10 + (si as u64);
+            let src = Arc::new(MockSource::new(MockConfig::instant(seed, size)));
+            let c = EngineConfig {
+                chunk_size,
+                ..cfg(4)
+            };
+            let name = format!("chunk_{chunk_size}_{size}.bin");
+            let sp = spec(dir.path(), &name, size);
+            let rep = completed(Engine::new(c).start(sp.clone(), src).wait().await);
+            assert_eq!(rep.total_bytes, size);
+            assert!(verify_file(&sp.dest, seed, size).unwrap());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changing_global_chunk_size_keeps_resumed_task_safe_and_applies_to_new_tasks() {
+    use turbo_engine::chunk::{CHUNK_SIZE_1M, CHUNK_SIZE_512K};
+    use turbo_engine::queue::{DownloadQueue, JobStatus, QueueConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let size = 6 * MIB + 4_096;
+    let src1 = Arc::new(MockSource::new(MockConfig {
+        latency: Duration::from_millis(8),
+        ..MockConfig::instant(71, size)
+    }));
+    let sp1 = spec(dir.path(), "resume_safe.bin", size);
+
+    let mut base_cfg = cfg(2);
+    base_cfg.chunk_size = CHUNK_SIZE_512K;
+    let queue = DownloadQueue::new(
+        Engine::new(base_cfg.clone()),
+        QueueConfig {
+            max_concurrent: 2,
+            global_workers: 6,
+        },
+    );
+
+    let id1 = queue.add_with_chunk_size(sp1.clone(), src1.clone(), Some(CHUNK_SIZE_512K));
+    assert_eq!(queue.job_chunk_size(&id1), Some(CHUNK_SIZE_512K));
+
+    // Wait until at least 1 chunk is persisted in the manifest, then pause.
+    let mpath1 = manifest_path(&sp1.dest);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(Some(m)) = Manifest::load(&mpath1) {
+            if !m.done.is_empty() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    queue.pause(&id1);
+    let paused = queue.wait(&id1).await.unwrap();
+    assert!(matches!(paused, JobStatus::Paused));
+
+    // Change global chunk size setting to 1 MiB for NEW downloads.
+    let mut new_cfg = base_cfg.clone();
+    new_cfg.chunk_size = CHUNK_SIZE_1M;
+    queue.update_engine_config(new_cfg);
+
+    // Enqueue a brand-new download: it must inherit 1 MiB.
+    let src2 = Arc::new(MockSource::new(MockConfig::instant(72, 4 * MIB)));
+    let sp2 = spec(dir.path(), "new_1m.bin", 4 * MIB);
+    let id2 = queue.add(sp2.clone(), src2);
+    assert_eq!(queue.job_chunk_size(&id2), Some(CHUNK_SIZE_1M));
+
+    // Resume the paused task: it must retain its original 512 KiB chunk size and finish cleanly.
+    assert!(queue.resume(&id1));
+    assert_eq!(queue.job_chunk_size(&id1), Some(CHUNK_SIZE_512K));
+
+    let st1 = queue.wait(&id1).await.unwrap();
+    let st2 = queue.wait(&id2).await.unwrap();
+    assert!(matches!(st1, JobStatus::Completed { .. }), "st1={st1:?}");
+    assert!(matches!(st2, JobStatus::Completed { .. }), "st2={st2:?}");
+    assert!(verify_file(&sp1.dest, 71, size).unwrap());
+    assert!(verify_file(&sp2.dest, 72, 4 * MIB).unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resuming_existing_manifest_with_mismatched_chunk_size_returns_manifest_error() {
+    use turbo_engine::chunk::{CHUNK_SIZE_1M, CHUNK_SIZE_512K};
+
+    let dir = tempfile::tempdir().unwrap();
+    let size = 4 * MIB;
+    let src = Arc::new(MockSource::new(MockConfig {
+        latency: Duration::from_millis(10),
+        ..MockConfig::instant(88, size)
+    }));
+    let sp = spec(dir.path(), "mismatch.bin", size);
+
+    // Run at 512 KiB and pause after persisting at least one chunk.
+    let dl = Engine::new(EngineConfig {
+        chunk_size: CHUNK_SIZE_512K,
+        ..cfg(2)
+    })
+    .start(sp.clone(), src.clone());
+    let mpath = manifest_path(&sp.dest);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(Some(m)) = Manifest::load(&mpath) {
+            if !m.done.is_empty() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    dl.pause();
+    let out = dl.wait().await.unwrap();
+    assert!(matches!(out, Outcome::Paused(_)));
+
+    // Attempting to resume the same destination/source/size with 1 MiB must error cleanly.
+    let err = Engine::new(EngineConfig {
+        chunk_size: CHUNK_SIZE_1M,
+        ..cfg(2)
+    })
+    .start(sp.clone(), src)
+    .wait()
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), "manifest");
+    // Original manifest and partial data must remain intact for a valid 512 KiB resume.
+    assert!(mpath.exists());
+    assert!(part_path(&sp.dest).exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fixed_worker_cap_respects_per_job_limit_and_global_budget() {
+    use turbo_engine::queue::{DownloadQueue, JobStatus, QueueConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let size = 8 * MIB;
+    let src = Arc::new(MockSource::new(MockConfig {
+        latency: Duration::from_millis(15),
+        ..MockConfig::instant(91, size)
+    }));
+
+    // Global budget is 12, but fixed worker cap per file is 4.
+    let fixed_cfg = EngineConfig {
+        adaptive: false,
+        start_workers: 4,
+        min_workers: 1,
+        max_workers: 4,
+        per_job_worker_cap: Some(4),
+        progress_interval: Duration::from_millis(20),
+        ..cfg(4)
+    };
+    let queue = DownloadQueue::new(
+        Engine::new(fixed_cfg),
+        QueueConfig {
+            max_concurrent: 3,
+            global_workers: 12,
+        },
+    );
+    let sp = spec(dir.path(), "fixed_cap.bin", size);
+    let id = queue.add(sp.clone(), src.clone());
+    let st = queue.wait(&id).await.unwrap();
+    assert!(matches!(st, JobStatus::Completed { .. }));
+    assert!(
+        src.max_in_flight.load(SeqCst) <= 4,
+        "Fixed mode exceeded per_job_worker_cap=4: saw {}",
+        src.max_in_flight.load(SeqCst)
+    );
+    assert!(verify_file(&sp.dest, 91, size).unwrap());
+}

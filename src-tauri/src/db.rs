@@ -1,22 +1,71 @@
 //! Embedded SQLite persistence (WAL mode) storing settings, task states, and completed download history.
 //! - Uses an atomic transaction for recording history + deleting completed tasks (V3-MED-02 fixed).
 //! - Surfaces settings/history/task read errors explicitly instead of silently defaulting (V3-MED-04 fixed).
+//! - V11: Backwards-compatible serde defaults for expanded AppSettings, safe `tasks.chunk_size` column
+//!   migration so resumed tasks always retain their original chunk size, and `clear_history()`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+use turbo_engine::chunk::CHUNK_SIZE_512K;
+
+fn default_chunk_size_bytes() -> u64 {
+    CHUNK_SIZE_512K
+}
+fn default_worker_mode() -> String {
+    "adaptive".into()
+}
+fn default_fixed_workers() -> usize {
+    4
+}
+fn default_adaptive_min_workers() -> usize {
+    1
+}
+fn default_adaptive_max_workers() -> usize {
+    12
+}
+fn default_max_retries() -> u32 {
+    5
+}
+fn default_auto_resume() -> bool {
+    true
+}
+fn default_log_level() -> String {
+    "info".into()
+}
+fn default_perf_monitoring() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub download_dir: String,
     pub max_concurrent: usize,
     pub global_workers: usize,
+    #[serde(default = "default_chunk_size_bytes")]
+    pub chunk_size_bytes: u64,
+    #[serde(default = "default_worker_mode")]
+    pub worker_mode: String,
+    #[serde(default = "default_fixed_workers")]
+    pub fixed_workers: usize,
+    #[serde(default = "default_adaptive_min_workers")]
+    pub adaptive_min_workers: usize,
+    #[serde(default = "default_adaptive_max_workers")]
+    pub adaptive_max_workers: usize,
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u32,
+    #[serde(default = "default_auto_resume")]
+    pub auto_resume: bool,
     pub language: String,
     pub theme: String,
     pub notifications: bool,
     pub verify_sha256: bool,
+    #[serde(default = "default_log_level")]
+    pub log_level: String,
+    #[serde(default = "default_perf_monitoring")]
+    pub perf_monitoring: bool,
 }
 
 impl Default for AppSettings {
@@ -35,10 +84,19 @@ impl Default for AppSettings {
             download_dir: default_dir,
             max_concurrent: 3,
             global_workers: 12,
+            chunk_size_bytes: default_chunk_size_bytes(),
+            worker_mode: default_worker_mode(),
+            fixed_workers: default_fixed_workers(),
+            adaptive_min_workers: default_adaptive_min_workers(),
+            adaptive_max_workers: default_adaptive_max_workers(),
+            max_retries: default_max_retries(),
+            auto_resume: default_auto_resume(),
             language: "ar".into(),
             theme: "dark".into(),
             notifications: true,
             verify_sha256: true,
+            log_level: default_log_level(),
+            perf_monitoring: default_perf_monitoring(),
         }
     }
 }
@@ -51,6 +109,8 @@ pub struct PersistedTask {
     pub filename: String,
     pub dest_path: String,
     pub size_bytes: u64,
+    #[serde(default = "default_chunk_size_bytes")]
+    pub chunk_size: u64,
     pub state: String,
 }
 
@@ -89,6 +149,7 @@ impl AppDb {
                  filename TEXT NOT NULL,
                  dest_path TEXT NOT NULL,
                  size_bytes INTEGER NOT NULL,
+                 chunk_size INTEGER NOT NULL DEFAULT 524288,
                  state TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS history (
@@ -102,6 +163,27 @@ impl AppDb {
              );",
         )
         .map_err(|e| e.to_string())?;
+
+        // Backwards-compatible migration for existing V10 databases without `tasks.chunk_size`.
+        let has_chunk_size = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(tasks)")
+                .map_err(|e| e.to_string())?;
+            let cols = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            cols.iter().any(|c| c == "chunk_size")
+        };
+        if !has_chunk_size {
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN chunk_size INTEGER NOT NULL DEFAULT 524288",
+                [],
+            )
+            .map_err(|e| format!("Failed migrating tasks.chunk_size column: {e}"))?;
+        }
+
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -135,9 +217,18 @@ impl AppDb {
     pub fn upsert_task(&self, t: &PersistedTask) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT OR REPLACE INTO tasks (id, chat_id, message_id, filename, dest_path, size_bytes, state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![t.id, t.chat_id, t.message_id, t.filename, t.dest_path, t.size_bytes as i64, t.state],
+            "INSERT OR REPLACE INTO tasks (id, chat_id, message_id, filename, dest_path, size_bytes, chunk_size, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                t.id,
+                t.chat_id,
+                t.message_id,
+                t.filename,
+                t.dest_path,
+                t.size_bytes as i64,
+                t.chunk_size as i64,
+                t.state
+            ],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
@@ -192,7 +283,7 @@ impl AppDb {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT id, chat_id, message_id, filename, dest_path, size_bytes, state FROM tasks",
+                "SELECT id, chat_id, message_id, filename, dest_path, size_bytes, chunk_size, state FROM tasks",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -204,7 +295,13 @@ impl AppDb {
                     filename: r.get(3)?,
                     dest_path: r.get(4)?,
                     size_bytes: r.get::<_, i64>(5)?.max(0) as u64,
-                    state: r.get(6)?,
+                    chunk_size: r
+                        .get::<_, i64>(6)
+                        .ok()
+                        .filter(|&v| v > 0)
+                        .map(|v| v as u64)
+                        .unwrap_or(CHUNK_SIZE_512K),
+                    state: r.get(7)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -235,5 +332,11 @@ impl AppDb {
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("Corrupt history row in SQLite: {e}"))
+    }
+
+    pub fn clear_history(&self) -> Result<usize, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM history", [])
+            .map_err(|e| format!("Failed clearing history: {e}"))
     }
 }

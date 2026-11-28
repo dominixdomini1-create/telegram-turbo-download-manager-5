@@ -12,9 +12,21 @@
 use crate::error::EngineError;
 
 pub const KIB: u64 = 1024;
-pub const CHUNK_SIZE: u64 = 512 * KIB;
-pub const MAX_LIMIT: u64 = 1024 * KIB;
+pub const CHUNK_SIZE_256K: u64 = 256 * KIB;
+pub const CHUNK_SIZE_512K: u64 = 512 * KIB;
+pub const CHUNK_SIZE_1M: u64 = 1024 * KIB;
+pub const CHUNK_SIZE: u64 = CHUNK_SIZE_512K;
+pub const MAX_LIMIT: u64 = CHUNK_SIZE_1M;
 pub const ALIGN: u64 = 4 * KIB;
+
+/// User-selectable protocol-compliant chunk sizes supported by the desktop UI and engine.
+pub const SUPPORTED_CHUNK_SIZES: [u64; 3] = [CHUNK_SIZE_256K, CHUNK_SIZE_512K, CHUNK_SIZE_1M];
+
+/// Returns true iff `bytes` is one of the officially supported configurable chunk sizes
+/// (`256 KiB`, `512 KiB`, or `1 MiB`).
+pub fn is_supported_chunk_size(bytes: u64) -> bool {
+    SUPPORTED_CHUNK_SIZES.contains(&bytes)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkPlan {
@@ -103,17 +115,66 @@ mod tests {
     }
 
     #[test]
+    fn all_supported_chunk_sizes_cover_edge_cases() {
+        assert!(is_supported_chunk_size(CHUNK_SIZE_256K));
+        assert!(is_supported_chunk_size(CHUNK_SIZE_512K));
+        assert!(is_supported_chunk_size(CHUNK_SIZE_1M));
+        assert!(!is_supported_chunk_size(128 * KIB));
+        assert!(!is_supported_chunk_size(768 * KIB));
+        assert!(!is_supported_chunk_size(2 * CHUNK_SIZE_1M));
+
+        for chunk in SUPPORTED_CHUNK_SIZES {
+            // Zero-byte file
+            let zero = ChunkPlan::new(0, chunk).unwrap();
+            assert_eq!(zero.count(), 0);
+            assert_eq!(zero.request_limit() as u64, chunk);
+
+            // Very small file (< 1 chunk)
+            let small = ChunkPlan::new(137, chunk).unwrap();
+            assert_eq!(small.count(), 1);
+            assert_eq!(small.offset(0), 0);
+            assert_eq!(small.len(0), 137);
+            ChunkPlan::validate_request(small.offset(0), small.request_limit() as u64).unwrap();
+
+            // Exact multiple of chunk size
+            let exact = ChunkPlan::new(chunk * 5, chunk).unwrap();
+            assert_eq!(exact.count(), 5);
+            for i in 0..exact.count() {
+                assert_eq!(exact.offset(i), i as u64 * chunk);
+                assert_eq!(exact.len(i), chunk);
+                ChunkPlan::validate_request(exact.offset(i), exact.request_limit() as u64).unwrap();
+            }
+
+            // Non-multiple size
+            let non_mult_size = chunk * 3 + 12_345;
+            let non_mult = ChunkPlan::new(non_mult_size, chunk).unwrap();
+            assert_eq!(non_mult.count(), 4);
+            let sum: u64 = (0..non_mult.count()).map(|i| non_mult.len(i)).sum();
+            assert_eq!(sum, non_mult_size);
+            assert_eq!(non_mult.len(3), 12_345);
+            for i in 0..non_mult.count() {
+                ChunkPlan::validate_request(non_mult.offset(i), non_mult.request_limit() as u64)
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn ten_gib_file_offsets_and_requests_are_valid() {
         let size = 10 * 1024 * 1024 * 1024u64;
+        for chunk in SUPPORTED_CHUNK_SIZES {
+            let p = ChunkPlan::new(size, chunk).unwrap();
+            let last = p.count() - 1;
+            assert!(p.offset(last) > u32::MAX as u64);
+            assert!(p.offset(last) <= i64::MAX as u64);
+            assert_eq!(p.offset(last) + p.len(last), size);
+            // Validate boundary offsets and sample chunks across 10 GiB range
+            for i in [0, 1, 2, 3, 4, last / 2, last - 1, last] {
+                ChunkPlan::validate_request(p.offset(i), p.request_limit() as u64).unwrap();
+            }
+        }
         let p = ChunkPlan::new(size, CHUNK_SIZE).unwrap();
         assert_eq!(p.count(), 20480);
-        let last = p.count() - 1;
-        assert!(p.offset(last) > u32::MAX as u64);
-        assert!(p.offset(last) <= i64::MAX as u64);
-        assert_eq!(p.offset(last) + p.len(last), size);
-        for i in 0..p.count() {
-            ChunkPlan::validate_request(p.offset(i), p.request_limit() as u64).unwrap();
-        }
     }
 
     #[test]

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 use tokio::sync::{watch, Notify};
 
-use crate::engine::{Engine, JobSpec, Outcome, Progress, RunState};
+use crate::engine::{Engine, EngineConfig, JobSpec, Outcome, Progress, RunState};
 use crate::manifest::{manifest_path, part_path};
 use crate::source::ChunkSource;
 
@@ -168,6 +168,14 @@ impl WorkerBudgetGate {
         }
     }
 
+    fn global_workers_budget(&self) -> usize {
+        self.state.lock().unwrap().global_workers
+    }
+
+    fn max_concurrent_limit(&self) -> usize {
+        self.state.lock().unwrap().max_concurrent
+    }
+
     #[cfg(test)]
     fn active_grants(&self) -> Vec<usize> {
         let st = self.state.lock().unwrap();
@@ -177,11 +185,13 @@ impl WorkerBudgetGate {
 
 struct Job {
     spec: JobSpec,
+    chunk_size: u64,
     source: Arc<dyn ChunkSource>,
     transition_lock: Mutex<()>,
     state: Mutex<Arc<watch::Sender<RunState>>>,
     status: watch::Sender<JobStatus>,
     progress: Mutex<Option<watch::Receiver<Progress>>>,
+    cap_rx: Mutex<Option<watch::Receiver<usize>>>,
 }
 
 pub struct DownloadQueue {
@@ -207,15 +217,43 @@ impl DownloadQueue {
         self.gate.reconfigure(q.max_concurrent, q.global_workers);
     }
 
+    /// Updates the template `EngineConfig` used for NEW downloads without mutating
+    /// the chunk size of already-created or paused tasks (preserving resume safety).
+    pub fn update_engine_config(&self, cfg: EngineConfig) {
+        let mut guard = self.base_engine.lock().unwrap();
+        *guard = guard.with_config(cfg);
+    }
+
+    pub fn global_workers_budget(&self) -> usize {
+        self.gate.global_workers_budget()
+    }
+
+    pub fn max_concurrent_limit(&self) -> usize {
+        self.gate.max_concurrent_limit()
+    }
+
     pub fn add(&self, spec: JobSpec, source: Arc<dyn ChunkSource>) -> String {
+        self.add_with_chunk_size(spec, source, None)
+    }
+
+    pub fn add_with_chunk_size(
+        &self,
+        spec: JobSpec,
+        source: Arc<dyn ChunkSource>,
+        chunk_size: Option<u64>,
+    ) -> String {
         let id = spec.id.clone();
+        let resolved_chunk =
+            chunk_size.unwrap_or_else(|| self.base_engine.lock().unwrap().config().chunk_size);
         let job = Arc::new(Job {
             spec,
+            chunk_size: resolved_chunk,
             source,
             transition_lock: Mutex::new(()),
             state: Mutex::new(Arc::new(watch::channel(RunState::Running).0)),
             status: watch::channel(JobStatus::Queued).0,
             progress: Mutex::new(None),
+            cap_rx: Mutex::new(None),
         });
         self.jobs.lock().unwrap().insert(id.clone(), job.clone());
         self.spawn_job(job);
@@ -223,14 +261,27 @@ impl DownloadQueue {
     }
 
     pub fn add_paused(&self, spec: JobSpec, source: Arc<dyn ChunkSource>) -> String {
+        self.add_paused_with_chunk_size(spec, source, None)
+    }
+
+    pub fn add_paused_with_chunk_size(
+        &self,
+        spec: JobSpec,
+        source: Arc<dyn ChunkSource>,
+        chunk_size: Option<u64>,
+    ) -> String {
         let id = spec.id.clone();
+        let resolved_chunk =
+            chunk_size.unwrap_or_else(|| self.base_engine.lock().unwrap().config().chunk_size);
         let job = Arc::new(Job {
             spec,
+            chunk_size: resolved_chunk,
             source,
             transition_lock: Mutex::new(()),
             state: Mutex::new(Arc::new(watch::channel(RunState::Paused).0)),
             status: watch::channel(JobStatus::Paused).0,
             progress: Mutex::new(None),
+            cap_rx: Mutex::new(None),
         });
         self.jobs.lock().unwrap().insert(id.clone(), job);
         id
@@ -258,15 +309,21 @@ impl DownloadQueue {
                 job.status.send_replace(st);
                 return;
             };
-            // Allow the engine to spawn up to `ceiling_workers` parked/ready worker tasks, while
-            // `permit.cap_rx` dynamically caps how many are active at any instant (12 -> 6 -> 4 -> 6 -> 12).
+            // Preserve the job's original chunk_size across pause/resume even if global settings changed.
             let mut cfg = base_engine.config().clone();
-            cfg.max_workers = permit.ceiling_workers.clamp(1, 64);
-            let initial_grant = (*permit.cap_rx.borrow()).clamp(1, cfg.max_workers);
+            cfg.chunk_size = job.chunk_size;
+            let ceiling = permit.ceiling_workers.clamp(1, 64);
+            let effective_ceiling = cfg
+                .per_job_worker_cap
+                .map_or(ceiling, |c| c.min(ceiling))
+                .max(1);
+            cfg.max_workers = effective_ceiling;
+            let initial_grant = (*permit.cap_rx.borrow()).clamp(1, effective_ceiling);
             cfg.start_workers = cfg.start_workers.min(initial_grant).max(1);
             cfg.min_workers = cfg.min_workers.min(cfg.start_workers).max(1);
             let job_engine = base_engine.with_config(cfg);
 
+            *job.cap_rx.lock().unwrap() = Some(permit.cap_rx.clone());
             job.status.send_replace(JobStatus::Running);
             let n = running.fetch_add(1, SeqCst) + 1;
             peak.fetch_max(n, SeqCst);
@@ -279,6 +336,7 @@ impl DownloadQueue {
             *job.progress.lock().unwrap() = Some(dl.subscribe());
             let res = dl.wait().await;
             running.fetch_sub(1, SeqCst);
+            *job.cap_rx.lock().unwrap() = None;
             drop(permit);
             job.status.send_replace(match res {
                 Ok(Outcome::Completed(r)) => JobStatus::Completed {
@@ -370,6 +428,19 @@ impl DownloadQueue {
             .unwrap()
             .as_ref()
             .map(|r| r.borrow().clone())
+    }
+
+    pub fn job_chunk_size(&self, id: &str) -> Option<u64> {
+        self.job(id).map(|j| j.chunk_size)
+    }
+
+    pub fn worker_grant(&self, id: &str) -> Option<usize> {
+        self.job(id)?
+            .cap_rx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|r| *r.borrow())
     }
 
     #[cfg(test)]

@@ -53,6 +53,9 @@ pub struct EngineConfig {
     pub max_flood_wait: Duration,
     /// Chunks buffered between workers and the writer (memory cap = depth × chunk_size).
     pub channel_depth: usize,
+    /// Optional per-job ceiling (used by fixed-worker and adaptive-max desktop settings)
+    /// applied on top of any live queue budget cap.
+    pub per_job_worker_cap: Option<usize>,
 }
 
 impl Default for EngineConfig {
@@ -73,6 +76,7 @@ impl Default for EngineConfig {
             verify_on_finalize: true,
             max_flood_wait: Duration::from_secs(3600),
             channel_depth: 32,
+            per_job_worker_cap: None,
         }
     }
 }
@@ -165,6 +169,8 @@ pub struct Progress {
     pub requests: u64,
     pub retries: u64,
     pub failures: u64,
+    pub chunk_size: u64,
+    pub avg_latency_ms: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -344,7 +350,20 @@ fn prepare(
     let mpath = manifest_path(&spec.dest);
 
     let part_len = std::fs::metadata(&part).map(|m| m.len()).ok();
-    let reusable = Manifest::load(&mpath)?
+    let loaded = Manifest::load(&mpath)?;
+    if let Some(ref existing) = loaded {
+        if existing.source_id == spec.source_id
+            && existing.file_size == spec.size
+            && existing.chunk_size != plan.chunk()
+        {
+            return Err(EngineError::Manifest(format!(
+                "existing partial download manifest uses chunk_size {} bytes, which is incompatible with requested chunk_size {} bytes; resume must keep the original chunk size or restart cleanly",
+                existing.chunk_size,
+                plan.chunk()
+            )));
+        }
+    }
+    let reusable = loaded
         .filter(|m| m.compatible(&spec.source_id, spec.size, plan.chunk()))
         .filter(|_| part_len == Some(spec.size));
     let fresh = reusable.is_none();
@@ -692,7 +711,8 @@ fn spawn_ticker(ctx: TickerCtx) -> JoinHandle<()> {
         loop {
             tick.tick().await;
             if let Some(ref c_rx) = cap_rx {
-                let c = *c_rx.borrow();
+                let raw_c = *c_rx.borrow();
+                let c = raw_c.min(cfg.per_job_worker_cap.unwrap_or(usize::MAX));
                 if last_cap != Some(c) {
                     last_cap = Some(c);
                     if cfg.adaptive {
@@ -778,6 +798,8 @@ fn spawn_ticker(ctx: TickerCtx) -> JoinHandle<()> {
                 requests: Metrics::get(&sh.metrics.requests),
                 retries: Metrics::get(&sh.metrics.retries),
                 failures: Metrics::get(&sh.metrics.failures),
+                chunk_size: plan.chunk(),
+                avg_latency_ms: sh.metrics.avg_latency_ms(),
             });
         }
     })
@@ -827,10 +849,11 @@ async fn run(
     } else {
         cfg.max_workers
     };
-    let initial_cap = cap_rx
+    let raw_initial_cap = cap_rx
         .as_ref()
         .map(|c| *c.borrow())
         .unwrap_or(cfg.max_workers);
+    let initial_cap = raw_initial_cap.min(cfg.per_job_worker_cap.unwrap_or(usize::MAX));
     let spawn_n = if cfg.adaptive {
         cfg.max_workers.max(initial_cap).min(hard_cap)
     } else {
@@ -856,7 +879,7 @@ async fn run(
     let initial_target = if cfg.adaptive {
         cfg.start_workers.min(controller_max)
     } else {
-        cfg.start_workers
+        cfg.start_workers.min(initial_cap.max(1))
     };
     let controller = Arc::new(Mutex::new(AdaptiveController::new(AdaptiveConfig::new(
         cfg.min_workers,

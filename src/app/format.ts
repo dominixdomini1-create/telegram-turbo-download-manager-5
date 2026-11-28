@@ -1,22 +1,63 @@
-const U = ["B", "KB", "MB", "GB", "TB"];
-export function fmtBytes(n: number, d = 1): string {
-  if (!isFinite(n) || n <= 0) return "0 B";
-  let i = 0;
-  while (n >= 1024 && i < U.length - 1) {
-    n /= 1024;
-    i++;
+export function fmtBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let value = bytes;
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
   }
-  return `${n.toFixed(i === 0 ? 0 : d)} ${U[i]}`;
+  return `${value >= 100 || idx === 0 ? value.toFixed(0) : value.toFixed(2)} ${units[idx]}`;
 }
-export const fmtSpeed = (bps: number) => `${fmtBytes(bps, 2)}/s`;
-export function fmtEta(s: number | null): string {
-  if (s === null || !isFinite(s)) return "—";
-  s = Math.round(s);
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
-  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+
+export function fmtSpeed(bps: number): string {
+  if (!Number.isFinite(bps) || bps <= 0) return "0 B/s";
+  return `${fmtBytes(bps)}/s`;
 }
-export const fmtDuration = (ms: number) => fmtEta(ms / 1000);
-export function fmtTime(ms: number, lang: string): string {
-  return new Date(ms).toLocaleString(lang === "ar" ? "ar-u-nu-latn" : "en-GB", { dateStyle: "medium", timeStyle: "short" });
+
+export function fmtEta(secs: number | null | undefined): string {
+  if (secs == null || !Number.isFinite(secs) || secs < 0) return "—";
+  const total = Math.ceil(secs);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
+  if (m > 0) return `${m}m ${String(s).padStart(2, "0")}s`;
+  return `${s}s`;
+}
+
+export function fmtLatency(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "—";
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)} s`;
+  return `${Math.round(ms)} ms`;
+}
+
+export function fmtChunkSize(bytes: number): string {
+  if (bytes === 262_144) return "256 KiB";
+  if (bytes === 524_288) return "512 KiB";
+  if (bytes === 1_048_576) return "1 MiB";
+  return fmtBytes(bytes);
+}
+
+export function fmtDate(unixSeconds: number, lang: "ar" | "en"): string {
+  if (!Number.isFinite(unixSeconds) || unixSeconds <= 0) return "—";
+  try {
+    return new Intl.DateTimeFormat(lang === "ar" ? "ar-EG" : "en-US", {
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(new Date(unixSeconds * 1000));
+  } catch {
+    return new Date(unixSeconds * 1000).toLocaleString();
+  }
+}
+
+export function fmtCountdown(secs: number, lang: "ar" | "en"): string {
+  const s = Math.max(0, Math.ceil(secs));
+  if (lang === "ar") {
+    return `${s} ثانية`;
+  }
+  return `${s}s`;
 }
