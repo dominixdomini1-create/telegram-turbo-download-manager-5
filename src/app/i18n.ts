@@ -258,6 +258,7 @@ const ar = {
   btnSaveSettings: "حفظ وتطبيق الإعدادات",
   btnSaving: "جارٍ الحفظ...",
   btnResetDefaults: "استعادة الافتراضي",
+  btnDiscardChanges: "تجاهل التغييرات",
   setSavedOk: "تم حفظ الإعدادات وتطبيقها على المحرك بنجاح.",
   setUnsavedHint: "لديك تغييرات غير محفوظة.",
   setCleanHint: "جميع الإعدادات متزامنة مع المحرك.",
@@ -328,6 +329,7 @@ const ar = {
 
   // Validation messages
   errEmptyDir: "مسار مجلد التحميل لا يمكن أن يكون فارغاً.",
+  errUnsafeDir: "مسار مجلد التحميل يحتوي على رموز غير آمنة (مثل ..).",
   errInvalidConcurrent: "التحميلات المتزامنة يجب أن تكون بين 1 و 8.",
   errInvalidGlobalWorkers: "ميزانية العمّال الإجمالية يجب أن تكون بين 1 و 32.",
   errInvalidChunkSize: "حجم الجزء غير مدعوم. اختر 256 KiB أو 512 KiB أو 1 MiB.",
@@ -617,6 +619,7 @@ const en: typeof ar = {
   btnSaveSettings: "Save & Apply Settings",
   btnSaving: "Saving...",
   btnResetDefaults: "Reset Defaults",
+  btnDiscardChanges: "Discard Changes",
   setSavedOk: "Settings saved and applied to the engine.",
   setUnsavedHint: "You have unsaved changes.",
   setCleanHint: "All settings are synced with the engine.",
@@ -687,6 +690,7 @@ const en: typeof ar = {
 
   // Validation messages
   errEmptyDir: "Download destination folder cannot be empty.",
+  errUnsafeDir: "Download destination folder contains unsafe path segments (e.g. '..').",
   errInvalidConcurrent: "Concurrent downloads must be between 1 and 8.",
   errInvalidGlobalWorkers: "Global worker budget must be between 1 and 32.",
   errInvalidChunkSize: "Unsupported chunk size. Choose 256 KiB, 512 KiB, or 1 MiB.",

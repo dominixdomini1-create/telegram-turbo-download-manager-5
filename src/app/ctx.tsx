@@ -9,6 +9,7 @@ import React, {
 } from "react";
 import { dict, type Dict, type Lang } from "./i18n";
 import {
+  areSettingsEqual,
   DEFAULT_SETTINGS,
   normalizeSettings,
   parseFloodWaitError,
@@ -66,10 +67,12 @@ interface AppContextValue {
   refreshSessionDiagnostics: () => Promise<void>;
   snap: EngineSnapshot | null;
   settings: AppSettings;
+  settingsLoadError: string | null;
   t: Dict;
   lang: Lang;
   isRtl: boolean;
   refreshSnapshot: () => Promise<void>;
+  reloadSettings: () => Promise<void>;
   applySettings: (next: AppSettings) => Promise<AppSettings>;
   toggleTheme: () => Promise<void>;
   toggleLanguage: () => Promise<void>;
@@ -127,6 +130,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [settings, setSettings] = useState<AppSettings>(() =>
     isTauri ? { ...DEFAULT_SETTINGS } : loadPreviewSettings()
   );
+  const [settingsLoadError, setSettingsLoadError] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [throughputHistory, setThroughputHistory] = useState<ThroughputPoint[]>([]);
 
@@ -149,6 +153,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const avatarInFlight = useRef<Set<number>>(new Set());
   const autoRestoreAttemptedRef = useRef(false);
   const restoredPendingRef = useRef(false);
+  const settingsVersionRef = useRef(0);
 
   const dismissToast = useCallback((id: number) => {
     setToasts((prev) => prev.filter((item) => item.id !== id));
@@ -182,11 +187,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const refreshSnapshot = useCallback(async () => {
     if (!isTauri) return;
+    const verBefore = settingsVersionRef.current;
     try {
       const s = await tauriApi.snapshot();
       const normalized = normalizeSettings(s.settings);
       setSnap({ ...s, settings: normalized });
-      setSettings(normalized);
+      if (verBefore === settingsVersionRef.current) {
+        setSettings((prev) => (areSettingsEqual(prev, normalized) ? prev : normalized));
+      }
       if (s.dialog_flood_wait_secs && s.dialog_flood_wait_secs > 0) {
         setDialogFloodUntil(Date.now() + s.dialog_flood_wait_secs * 1000);
       }
@@ -206,7 +214,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [isTauri]);
 
-  // V12 Startup: fetch snapshot + diagnostics and automatically restore saved DPAPI session
+  // V12 Startup: hydrate persisted SQLite settings immediately, fetch snapshot + diagnostics,
+  // and automatically restore saved DPAPI session.
   useEffect(() => {
     if (!isTauri) return;
     refreshSnapshot();
@@ -216,11 +225,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       autoRestoreAttemptedRef.current = true;
       setAutoRestoring(true);
       (async () => {
+        const bootVer = settingsVersionRef.current;
         try {
-          const loadedSettings = await tauriApi
-            .getSettings()
-            .then((s) => normalizeSettings(s))
-            .catch(() => DEFAULT_SETTINGS);
+          let loadedSettings = DEFAULT_SETTINGS;
+          try {
+            const raw = await tauriApi.getSettings();
+            loadedSettings = normalizeSettings(raw);
+            setSettingsLoadError(null);
+            if (bootVer === settingsVersionRef.current) {
+              setSettings((prev) =>
+                areSettingsEqual(prev, loadedSettings) ? prev : loadedSettings
+              );
+            }
+          } catch (settingsErr) {
+            setSettingsLoadError(String(settingsErr));
+          }
           const langAtBoot: Lang = loadedSettings.language === "en" ? "en" : "ar";
           const d = dict[langAtBoot];
 
@@ -289,11 +308,32 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       .catch(() => {});
   }, [isTauri, auth.step, refreshSnapshot]);
 
+  const reloadSettings = useCallback(async () => {
+    const ver = ++settingsVersionRef.current;
+    if (!isTauri) {
+      const loaded = loadPreviewSettings();
+      setSettingsLoadError(null);
+      setSettings((prev) => (areSettingsEqual(prev, loaded) ? prev : loaded));
+      return;
+    }
+    try {
+      const raw = await tauriApi.getSettings();
+      const normalized = normalizeSettings(raw);
+      if (ver === settingsVersionRef.current) {
+        setSettingsLoadError(null);
+        setSettings((prev) => (areSettingsEqual(prev, normalized) ? prev : normalized));
+      }
+    } catch (e) {
+      setSettingsLoadError(String(e));
+    }
+  }, [isTauri]);
+
   const applySettings = useCallback(
     async (next: AppSettings): Promise<AppSettings> => {
+      const ver = ++settingsVersionRef.current;
       if (!isTauri) {
         const normalized = normalizeSettings(next);
-        setSettings(normalized);
+        setSettings((prev) => (areSettingsEqual(prev, normalized) ? prev : normalized));
         try {
           localStorage.setItem(PREVIEW_STORAGE_KEY, JSON.stringify(normalized));
         } catch {
@@ -303,7 +343,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
       const saved = await tauriApi.updateSettings(next);
       const normalized = normalizeSettings(saved);
-      setSettings(normalized);
+      if (ver === settingsVersionRef.current) {
+        setSettingsLoadError(null);
+        setSettings((prev) => (areSettingsEqual(prev, normalized) ? prev : normalized));
+      }
       await refreshSnapshot();
       return normalized;
     },
@@ -479,10 +522,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     refreshSessionDiagnostics,
     snap,
     settings,
+    settingsLoadError,
     t,
     lang,
     isRtl: lang === "ar",
     refreshSnapshot,
+    reloadSettings,
     applySettings,
     toggleTheme,
     toggleLanguage,

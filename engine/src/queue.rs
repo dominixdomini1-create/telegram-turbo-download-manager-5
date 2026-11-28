@@ -52,16 +52,18 @@ struct BudgetState {
     active_caps: BTreeMap<u64, watch::Sender<usize>>,
     max_concurrent: usize,
     global_workers: usize,
+    per_job_worker_cap: Option<usize>,
 }
 
 impl BudgetState {
     /// Atomically distributes `global_workers` across all active jobs so:
-    /// - Every active job gets at least 1 worker
-    /// - `sum(caps) == global_workers` whenever `active_caps.len() >= 1`
+    /// - Every active job gets at least 1 worker (when `global_workers >= n`)
+    /// - Each job's grant never exceeds `per_job_worker_cap` when configured
+    /// - `sum(caps) == global_workers` whenever `active_caps.len() >= 1` and uncapped
     /// - First `rem` jobs get `base + 1`, rest get `base` (zero wasted workers)
     ///
-    /// Strictly enforces `sum(caps) == self.global_workers` at all times:
-    /// - When `global_workers >= n`: distributes evenly (`base + (idx < rem)`), every job gets >= 1.
+    /// Strictly enforces `sum(caps) <= self.global_workers` at all times:
+    /// - When `global_workers >= n`: distributes evenly (`base + (idx < rem)`), clamped to `per_job_worker_cap`.
     /// - When `global_workers < n`: oldest `global_workers` active jobs keep 1 worker each while
     ///   excess jobs receive cap `0` (cleanly parked between chunks, zero in-flight cancellation,
     ///   and automatically woken back up as soon as a job finishes or budget rises).
@@ -71,6 +73,7 @@ impl BudgetState {
             return;
         }
         let global = self.global_workers.max(1);
+        let per_job_cap = self.per_job_worker_cap.unwrap_or(usize::MAX).max(1);
         if global < n {
             for (idx, tx) in self.active_caps.values().enumerate() {
                 tx.send_replace(usize::from(idx < global));
@@ -80,8 +83,8 @@ impl BudgetState {
         let base = global / n;
         let rem = global % n;
         for (idx, tx) in self.active_caps.values().enumerate() {
-            let grant = base + usize::from(idx < rem);
-            tx.send_replace(grant.max(1));
+            let share = base + usize::from(idx < rem);
+            tx.send_replace(share.min(per_job_cap).max(1));
         }
     }
 
@@ -114,7 +117,11 @@ impl Drop for BudgetPermit {
 }
 
 impl WorkerBudgetGate {
-    fn new(max_concurrent: usize, global_workers: usize) -> Arc<Self> {
+    fn new(
+        max_concurrent: usize,
+        global_workers: usize,
+        per_job_worker_cap: Option<usize>,
+    ) -> Arc<Self> {
         let global = global_workers.clamp(1, 64);
         let conc = max_concurrent.clamp(1, global);
         Arc::new(Self {
@@ -123,6 +130,7 @@ impl WorkerBudgetGate {
                 active_caps: BTreeMap::new(),
                 max_concurrent: conc,
                 global_workers: global,
+                per_job_worker_cap: per_job_worker_cap.map(|c| c.clamp(1, 64)),
             }),
             notify: Notify::new(),
         })
@@ -138,6 +146,13 @@ impl WorkerBudgetGate {
         st.rebalance();
         drop(st);
         self.notify.notify_waiters();
+    }
+
+    /// Updates per-job worker ceiling AND immediately rebalances all already-running jobs in place!
+    fn set_per_job_worker_cap(&self, cap: Option<usize>) {
+        let mut st = self.state.lock().unwrap();
+        st.per_job_worker_cap = cap.map(|c| c.clamp(1, 64));
+        st.rebalance();
     }
 
     /// Atomically admits a job when `active_caps.len() < effective_max_concurrent()`,
@@ -204,9 +219,10 @@ pub struct DownloadQueue {
 
 impl DownloadQueue {
     pub fn new(engine: Engine, q: QueueConfig) -> Self {
+        let per_job_cap = engine.config().per_job_worker_cap;
         Self {
             base_engine: Mutex::new(engine),
-            gate: WorkerBudgetGate::new(q.max_concurrent, q.global_workers),
+            gate: WorkerBudgetGate::new(q.max_concurrent, q.global_workers, per_job_cap),
             jobs: Mutex::new(HashMap::new()),
             running: Arc::new(AtomicUsize::new(0)),
             peak_running: Arc::new(AtomicUsize::new(0)),
@@ -218,10 +234,15 @@ impl DownloadQueue {
     }
 
     /// Updates the template `EngineConfig` used for NEW downloads without mutating
-    /// the chunk size of already-created or paused tasks (preserving resume safety).
+    /// the chunk size of already-created or paused tasks (preserving resume safety),
+    /// and immediately rebalances live per-job worker caps across running downloads.
     pub fn update_engine_config(&self, cfg: EngineConfig) {
-        let mut guard = self.base_engine.lock().unwrap();
-        *guard = guard.with_config(cfg);
+        let per_job_cap = cfg.per_job_worker_cap;
+        {
+            let mut guard = self.base_engine.lock().unwrap();
+            *guard = guard.with_config(cfg);
+        }
+        self.gate.set_per_job_worker_cap(per_job_cap);
     }
 
     pub fn global_workers_budget(&self) -> usize {
@@ -321,6 +342,9 @@ impl DownloadQueue {
             let initial_grant = (*permit.cap_rx.borrow()).clamp(1, effective_ceiling);
             cfg.start_workers = cfg.start_workers.min(initial_grant).max(1);
             cfg.min_workers = cfg.min_workers.min(cfg.start_workers).max(1);
+            // Live `permit.cap_rx` from `WorkerBudgetGate` enforces `per_job_worker_cap` dynamically
+            // so mid-download `update_engine_config` changes can both scale up and scale down running jobs.
+            cfg.per_job_worker_cap = None;
             let job_engine = base_engine.with_config(cfg);
 
             *job.cap_rx.lock().unwrap() = Some(permit.cap_rx.clone());
@@ -475,7 +499,7 @@ mod budget_tests {
 
     #[tokio::test]
     async fn solo_and_sequential_rebalance_12_to_6_6_to_4_4_4_and_back_up() {
-        let gate = WorkerBudgetGate::new(3, 12);
+        let gate = WorkerBudgetGate::new(3, 12, None);
 
         // 1st job added alone -> gets all 12 workers
         let p1 = gate.acquire().await;
@@ -509,7 +533,7 @@ mod budget_tests {
 
     #[tokio::test]
     async fn batch_admission_never_under_allocates() {
-        let gate = WorkerBudgetGate::new(3, 12);
+        let gate = WorkerBudgetGate::new(3, 12, None);
         let (p1, p2) = tokio::join!(gate.acquire(), gate.acquire());
         assert_eq!(gate.active_grants(), vec![6, 6]);
         assert_eq!(*p1.cap_rx.borrow() + *p2.cap_rx.borrow(), 12);
@@ -518,7 +542,7 @@ mod budget_tests {
 
     #[tokio::test]
     async fn cancelling_waiting_job_does_not_strand_remaining_waiters() {
-        let gate = WorkerBudgetGate::new(2, 12);
+        let gate = WorkerBudgetGate::new(2, 12, None);
         let p1 = gate.acquire().await;
         let p2 = gate.acquire().await;
         assert_eq!(gate.active_grants(), vec![6, 6]);
@@ -541,7 +565,7 @@ mod budget_tests {
 
     #[tokio::test]
     async fn live_reconfigure_immediately_shrinks_active_caps() {
-        let gate = WorkerBudgetGate::new(3, 12);
+        let gate = WorkerBudgetGate::new(3, 12, None);
         let p1 = gate.acquire().await;
         let p2 = gate.acquire().await;
         assert_eq!(gate.active_grants(), vec![6, 6]);
@@ -555,7 +579,7 @@ mod budget_tests {
 
     #[tokio::test]
     async fn lowering_budget_below_active_jobs_strictly_enforces_sum_and_drains_cleanly() {
-        let gate = WorkerBudgetGate::new(3, 12);
+        let gate = WorkerBudgetGate::new(3, 12, None);
         let p1 = gate.acquire().await;
         let p2 = gate.acquire().await;
         let p3 = gate.acquire().await;
@@ -920,6 +944,68 @@ mod budget_tests {
             final_peak > 4 && final_peak <= 12,
             "Expected adaptive mode to grow into 5..=12, saw peak {}",
             final_peak
+        );
+    }
+
+    #[tokio::test]
+    async fn live_update_engine_config_rebalances_per_job_worker_cap_up_and_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, gate_tx) = BarrierConcurrencySource::new(Duration::ZERO);
+        gate_tx.send_replace(false);
+
+        let mut cfg = EngineConfig::fixed_workers(2);
+        cfg.per_job_worker_cap = Some(2);
+        cfg.progress_interval = Duration::from_millis(15);
+
+        let q = DownloadQueue::new(
+            Engine::new(cfg.clone()),
+            QueueConfig {
+                max_concurrent: 3,
+                global_workers: 12,
+            },
+        );
+        let id = q.add(
+            JobSpec {
+                id: "live-per-job-cap".into(),
+                source_id: "sim:live-per-job-cap".into(),
+                dest: dir.path().join("live_cap.bin"),
+                size: 32 * 512 * 1024,
+            },
+            src.clone(),
+        );
+
+        // Phase 1: capped at 2 even though global_workers = 12
+        src.wait_for_in_flight(2, Duration::from_secs(2)).await;
+        assert_eq!(q.worker_grant(&id), Some(2));
+        assert_eq!(src.phase_peak.load(SeqCst), 2);
+
+        // Phase 2: update_engine_config raises per_job_worker_cap 2 -> 6 live
+        let mut cfg_up = EngineConfig::fixed_workers(6);
+        cfg_up.per_job_worker_cap = Some(6);
+        cfg_up.progress_interval = Duration::from_millis(15);
+        q.update_engine_config(cfg_up);
+        assert_eq!(q.worker_grant(&id), Some(6));
+        src.wait_for_in_flight(6, Duration::from_secs(2)).await;
+        assert_eq!(src.phase_peak.load(SeqCst), 6);
+
+        // Phase 3: update_engine_config lowers per_job_worker_cap 6 -> 3 live
+        let mut cfg_down = EngineConfig::fixed_workers(3);
+        cfg_down.per_job_worker_cap = Some(3);
+        cfg_down.progress_interval = Duration::from_millis(15);
+        q.update_engine_config(cfg_down);
+        assert_eq!(q.worker_grant(&id), Some(3));
+        wait_for_progress(&q, &id, |p| p.workers_target <= 3, Duration::from_secs(2)).await;
+
+        gate_tx.send_replace(true);
+        wait_for_in_flight_at_most(&src, 3, Duration::from_secs(2)).await;
+        src.phase_peak.store(0, SeqCst);
+
+        let st = q.wait(&id).await.unwrap();
+        assert!(matches!(st, JobStatus::Completed { .. }));
+        assert!(
+            src.phase_peak.load(SeqCst) <= 3,
+            "Post-cap-shrink peak exceeded 3: got {}",
+            src.phase_peak.load(SeqCst)
         );
     }
 }

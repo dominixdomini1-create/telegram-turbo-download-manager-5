@@ -73,8 +73,14 @@ export interface SettingsValidationError {
 
 export function validateSettings(s: AppSettings): SettingsValidationError[] {
   const errors: SettingsValidationError[] = [];
-  if (!s.download_dir || s.download_dir.trim().length === 0) {
+  const trimmedDir = (s.download_dir ?? "").trim();
+  if (trimmedDir.length === 0) {
     errors.push({ field: "download_dir", code: "empty_download_dir" });
+  } else if (
+    trimmedDir.includes("\0") ||
+    trimmedDir.split(/[\\/]+/).some((seg) => seg === "..")
+  ) {
+    errors.push({ field: "download_dir", code: "unsafe_download_dir" });
   }
   if (!Number.isInteger(s.max_concurrent) || s.max_concurrent < 1 || s.max_concurrent > 8) {
     errors.push({ field: "max_concurrent", code: "invalid_max_concurrent" });
@@ -121,6 +127,63 @@ export function validateSettings(s: AppSettings): SettingsValidationError[] {
     errors.push({ field: "log_level", code: "invalid_log_level" });
   }
   return errors;
+}
+
+const APP_SETTINGS_KEYS: readonly (keyof AppSettings)[] = [
+  "download_dir",
+  "max_concurrent",
+  "global_workers",
+  "chunk_size_bytes",
+  "worker_mode",
+  "fixed_workers",
+  "adaptive_min_workers",
+  "adaptive_max_workers",
+  "max_retries",
+  "auto_resume",
+  "language",
+  "theme",
+  "notifications",
+  "verify_sha256",
+  "log_level",
+  "perf_monitoring",
+  "organize_by_channel",
+  "download_photos",
+  "download_albums",
+] as const;
+
+/**
+ * Canonical value equality across all 19 AppSettings fields (key-order independent).
+ * Prevents 750ms snapshot polling from causing spurious reference churn or draft resets.
+ */
+export function areSettingsEqual(a: AppSettings, b: AppSettings): boolean {
+  if (a === b) return true;
+  for (const key of APP_SETTINGS_KEYS) {
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
+}
+
+/**
+ * 3-way field-by-field reconciliation when persisted settings update externally
+ * (e.g., sidebar theme/language toggle or initial startup hydration):
+ * - If a field has NOT been modified locally (`draft[k] === prevPersisted[k]`), adopt `nextPersisted[k]`.
+ * - If a field WAS modified locally by the user, preserve `draft[k]` so unsaved edits never snap back.
+ */
+export function reconcileDraftWithPersisted(
+  draft: AppSettings,
+  prevPersisted: AppSettings,
+  nextPersisted: AppSettings
+): AppSettings {
+  if (areSettingsEqual(prevPersisted, nextPersisted)) {
+    return draft;
+  }
+  const merged: AppSettings = { ...draft };
+  for (const key of APP_SETTINGS_KEYS) {
+    if (draft[key] === prevPersisted[key]) {
+      (merged as unknown as Record<string, unknown>)[key] = nextPersisted[key];
+    }
+  }
+  return merged;
 }
 
 /**
@@ -297,17 +360,57 @@ export function getMediaDownloadState(
   }
 }
 
+function clampInt(val: unknown, min: number, max: number, fallback: number): number {
+  if (typeof val !== "number" || !Number.isFinite(val)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(val)));
+}
+
 export function normalizeSettings(partial?: Partial<AppSettings> | null): AppSettings {
   if (!partial) return { ...DEFAULT_SETTINGS };
+  const rawDir =
+    typeof partial.download_dir === "string" ? partial.download_dir.trim() : "";
+  const safeDir =
+    rawDir.length > 0 &&
+    !rawDir.includes("\0") &&
+    !rawDir.split(/[\\/]+/).some((seg) => seg === "..")
+      ? rawDir
+      : DEFAULT_SETTINGS.download_dir;
+  const adaptiveMax = clampInt(
+    partial.adaptive_max_workers,
+    1,
+    32,
+    DEFAULT_SETTINGS.adaptive_max_workers
+  );
+  const adaptiveMin = Math.min(
+    adaptiveMax,
+    clampInt(partial.adaptive_min_workers, 1, 32, DEFAULT_SETTINGS.adaptive_min_workers)
+  );
   return {
-    ...DEFAULT_SETTINGS,
-    ...partial,
+    download_dir: safeDir,
+    max_concurrent: clampInt(partial.max_concurrent, 1, 8, DEFAULT_SETTINGS.max_concurrent),
+    global_workers: clampInt(partial.global_workers, 1, 32, DEFAULT_SETTINGS.global_workers),
     chunk_size_bytes: isSupportedChunkSize(partial.chunk_size_bytes ?? -1)
       ? (partial.chunk_size_bytes as number)
       : DEFAULT_SETTINGS.chunk_size_bytes,
     worker_mode: partial.worker_mode === "fixed" ? "fixed" : "adaptive",
+    fixed_workers: clampInt(partial.fixed_workers, 1, 32, DEFAULT_SETTINGS.fixed_workers),
+    adaptive_min_workers: adaptiveMin,
+    adaptive_max_workers: adaptiveMax,
+    max_retries: clampInt(partial.max_retries, 0, 20, DEFAULT_SETTINGS.max_retries),
+    auto_resume:
+      typeof partial.auto_resume === "boolean"
+        ? partial.auto_resume
+        : DEFAULT_SETTINGS.auto_resume,
     language: partial.language === "en" ? "en" : "ar",
     theme: partial.theme === "light" ? "light" : "dark",
+    notifications:
+      typeof partial.notifications === "boolean"
+        ? partial.notifications
+        : DEFAULT_SETTINGS.notifications,
+    verify_sha256:
+      typeof partial.verify_sha256 === "boolean"
+        ? partial.verify_sha256
+        : DEFAULT_SETTINGS.verify_sha256,
     log_level:
       partial.log_level === "error" ||
       partial.log_level === "warn" ||
@@ -315,6 +418,10 @@ export function normalizeSettings(partial?: Partial<AppSettings> | null): AppSet
       partial.log_level === "debug"
         ? partial.log_level
         : DEFAULT_SETTINGS.log_level,
+    perf_monitoring:
+      typeof partial.perf_monitoring === "boolean"
+        ? partial.perf_monitoring
+        : DEFAULT_SETTINGS.perf_monitoring,
     organize_by_channel:
       typeof partial.organize_by_channel === "boolean"
         ? partial.organize_by_channel

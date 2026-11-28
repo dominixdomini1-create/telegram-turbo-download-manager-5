@@ -479,10 +479,13 @@ export function TelegramBrowserView() {
   const isMediaLoading =
     selectedChatId != null && mediaLoadingChatId === selectedChatId && !loadingMore;
 
-  // Group album counts by grouped_id
+  // Group album counts by grouped_id (respecting download_photos preference)
   const albumGroups = useMemo(() => {
     const map = new Map<number, MediaItem[]>();
     for (const item of currentMediaState?.items ?? []) {
+      const cat = classifyFileType(item.filename, item.mime_type);
+      const isPhoto = item.media_kind === "photo" || cat === "image";
+      if (!settings.download_photos && isPhoto) continue;
       if (item.grouped_id != null) {
         const arr = map.get(item.grouped_id) ?? [];
         arr.push(item);
@@ -490,7 +493,7 @@ export function TelegramBrowserView() {
       }
     }
     return map;
-  }, [currentMediaState]);
+  }, [currentMediaState, settings.download_photos]);
 
   const filteredMedia = useMemo(() => {
     const list = currentMediaState?.items ?? [];
@@ -622,6 +625,7 @@ export function TelegramBrowserView() {
   };
 
   const handleDownloadAlbum = async (groupId: number) => {
+    if (!settings.download_albums) return;
     const items = albumGroups.get(groupId) ?? [];
     for (const item of items) {
       const st = getMediaDownloadState(
@@ -1121,7 +1125,7 @@ export function TelegramBrowserView() {
                           </div>
 
                           <div className="shrink-0 flex items-center gap-1.5">
-                            {albumCount > 1 && item.grouped_id != null && (
+                            {settings.download_albums && albumCount > 1 && item.grouped_id != null && (
                               <ActionButton
                                 variant="ghost"
                                 size="xs"

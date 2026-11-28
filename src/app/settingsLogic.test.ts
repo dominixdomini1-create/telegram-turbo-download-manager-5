@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  areSettingsEqual,
   CHUNK_SIZE_1M,
   CHUNK_SIZE_256K,
   CHUNK_SIZE_512K,
@@ -12,10 +13,11 @@ import {
   normalizeSettings,
   parseFloodWaitError,
   parseTelegramLinkInput,
+  reconcileDraftWithPersisted,
   validateSettings,
 } from "./settingsLogic";
 import { dict } from "./i18n";
-import type { JobView } from "./tauriBridge";
+import type { AppSettings, JobView } from "./tauriBridge";
 
 test("supported chunk sizes match Telegram MTProto constraints", () => {
   assert.equal(isSupportedChunkSize(CHUNK_SIZE_256K), true);
@@ -26,7 +28,7 @@ test("supported chunk sizes match Telegram MTProto constraints", () => {
   assert.equal(isSupportedChunkSize(2_097_152), false);
 });
 
-test("validateSettings accepts defaults and rejects out-of-range fields", () => {
+test("validateSettings accepts defaults and rejects out-of-range or unsafe fields", () => {
   assert.deepEqual(validateSettings(DEFAULT_SETTINGS), []);
 
   const bad = validateSettings({
@@ -46,6 +48,104 @@ test("validateSettings accepts defaults and rejects out-of-range fields", () => 
   assert.ok(codes.has("invalid_chunk_size"));
   assert.ok(codes.has("min_gt_max"));
   assert.ok(codes.has("invalid_max_retries"));
+
+  const traversal = validateSettings({
+    ...DEFAULT_SETTINGS,
+    download_dir: "C:\\Downloads\\..\\Windows\\System32",
+  });
+  assert.deepEqual(traversal, [{ field: "download_dir", code: "unsafe_download_dir" }]);
+});
+
+test("areSettingsEqual compares all 19 fields by value regardless of object reference or key order", () => {
+  const a: AppSettings = { ...DEFAULT_SETTINGS };
+  const b: AppSettings = {
+    download_albums: DEFAULT_SETTINGS.download_albums,
+    download_photos: DEFAULT_SETTINGS.download_photos,
+    organize_by_channel: DEFAULT_SETTINGS.organize_by_channel,
+    perf_monitoring: DEFAULT_SETTINGS.perf_monitoring,
+    log_level: DEFAULT_SETTINGS.log_level,
+    verify_sha256: DEFAULT_SETTINGS.verify_sha256,
+    notifications: DEFAULT_SETTINGS.notifications,
+    theme: DEFAULT_SETTINGS.theme,
+    language: DEFAULT_SETTINGS.language,
+    auto_resume: DEFAULT_SETTINGS.auto_resume,
+    max_retries: DEFAULT_SETTINGS.max_retries,
+    adaptive_max_workers: DEFAULT_SETTINGS.adaptive_max_workers,
+    adaptive_min_workers: DEFAULT_SETTINGS.adaptive_min_workers,
+    fixed_workers: DEFAULT_SETTINGS.fixed_workers,
+    worker_mode: DEFAULT_SETTINGS.worker_mode,
+    chunk_size_bytes: DEFAULT_SETTINGS.chunk_size_bytes,
+    global_workers: DEFAULT_SETTINGS.global_workers,
+    max_concurrent: DEFAULT_SETTINGS.max_concurrent,
+    download_dir: DEFAULT_SETTINGS.download_dir,
+  };
+  assert.equal(areSettingsEqual(a, b), true);
+  assert.equal(areSettingsEqual(a, { ...b, chunk_size_bytes: CHUNK_SIZE_1M }), false);
+  assert.equal(areSettingsEqual(a, { ...b, organize_by_channel: true }), false);
+  assert.equal(areSettingsEqual(a, { ...b, log_level: "debug" }), false);
+});
+
+test("reconcileDraftWithPersisted prevents 750ms polling snap-back and preserves dirty fields across external toggles", () => {
+  const persisted: AppSettings = { ...DEFAULT_SETTINGS };
+  const userDraft: AppSettings = {
+    ...DEFAULT_SETTINGS,
+    chunk_size_bytes: CHUNK_SIZE_1M,
+    global_workers: 20,
+    worker_mode: "fixed",
+    fixed_workers: 6,
+    auto_resume: false,
+  };
+
+  // Identical 750ms poll returning a fresh object reference must leave draft untouched
+  const afterPoll = reconcileDraftWithPersisted(userDraft, persisted, { ...persisted });
+  assert.equal(afterPoll, userDraft);
+  assert.equal(afterPoll.chunk_size_bytes, CHUNK_SIZE_1M);
+  assert.equal(afterPoll.global_workers, 20);
+  assert.equal(afterPoll.auto_resume, false);
+
+  // External sidebar theme & language toggle updates only untouched fields while keeping dirty fields intact
+  const externalToggle: AppSettings = {
+    ...persisted,
+    theme: "light",
+    language: "en",
+  };
+  const afterToggle = reconcileDraftWithPersisted(userDraft, persisted, externalToggle);
+  assert.equal(afterToggle.theme, "light");
+  assert.equal(afterToggle.language, "en");
+  assert.equal(afterToggle.chunk_size_bytes, CHUNK_SIZE_1M);
+  assert.equal(afterToggle.global_workers, 20);
+  assert.equal(afterToggle.worker_mode, "fixed");
+  assert.equal(afterToggle.fixed_workers, 6);
+  assert.equal(afterToggle.auto_resume, false);
+
+  // Startup hydration on clean draft adopts all loaded non-default persisted settings
+  const loadedAtStartup: AppSettings = {
+    download_dir: "D:\\TelegramArchive",
+    max_concurrent: 5,
+    global_workers: 16,
+    chunk_size_bytes: CHUNK_SIZE_1M,
+    worker_mode: "fixed",
+    fixed_workers: 6,
+    adaptive_min_workers: 2,
+    adaptive_max_workers: 10,
+    max_retries: 8,
+    auto_resume: false,
+    language: "en",
+    theme: "light",
+    notifications: false,
+    verify_sha256: false,
+    log_level: "debug",
+    perf_monitoring: false,
+    organize_by_channel: true,
+    download_photos: false,
+    download_albums: false,
+  };
+  const afterHydration = reconcileDraftWithPersisted(
+    { ...DEFAULT_SETTINGS },
+    DEFAULT_SETTINGS,
+    loadedAtStartup
+  );
+  assert.equal(areSettingsEqual(afterHydration, loadedAtStartup), true);
 });
 
 test("computeWorkerAllocation mirrors Rust WorkerBudgetGate for adaptive and fixed modes", () => {
@@ -151,7 +251,7 @@ test("getMediaDownloadState maps real job states and connecting lock accurately"
   );
 });
 
-test("classifyFileType and normalizeSettings handle partial V10 settings cleanly", () => {
+test("classifyFileType and normalizeSettings handle partial V10 and out-of-range settings cleanly", () => {
   assert.equal(classifyFileType("movie.mkv", "video/x-matroska"), "video");
   assert.equal(classifyFileType("backup.tar.gz"), "archive");
   assert.equal(classifyFileType("track.flac"), "audio");
@@ -174,6 +274,25 @@ test("classifyFileType and normalizeSettings handle partial V10 settings cleanly
   assert.equal(migrated.organize_by_channel, false);
   assert.equal(migrated.download_photos, true);
   assert.equal(migrated.download_albums, true);
+
+  // Out-of-range or unsafe legacy values are clamped/sanitized safely
+  const sanitized = normalizeSettings({
+    download_dir: "C:\\bad\\..\\path",
+    max_concurrent: 99,
+    global_workers: 0,
+    chunk_size_bytes: 999,
+    adaptive_min_workers: 10,
+    adaptive_max_workers: 4,
+    max_retries: -3,
+  });
+  assert.equal(sanitized.download_dir, DEFAULT_SETTINGS.download_dir);
+  assert.equal(sanitized.max_concurrent, 8);
+  assert.equal(sanitized.global_workers, 1);
+  assert.equal(sanitized.chunk_size_bytes, CHUNK_SIZE_512K);
+  assert.equal(sanitized.adaptive_max_workers, 4);
+  assert.equal(sanitized.adaptive_min_workers, 4);
+  assert.equal(sanitized.max_retries, 0);
+  assert.deepEqual(validateSettings(sanitized), []);
 });
 
 test("parseTelegramLinkInput parses @username, public, and private t.me links accurately", () => {

@@ -157,6 +157,68 @@ impl Default for AppSettings {
     }
 }
 
+impl AppSettings {
+    /// Returns a safely bounded copy of persisted settings so legacy or manually edited
+    /// SQLite JSON rows never inject invalid runtime values into the download engine.
+    pub fn sanitized(&self) -> Self {
+        let def = Self::default();
+        let trimmed_dir = self.download_dir.trim();
+        let safe_dir = if trimmed_dir.is_empty()
+            || trimmed_dir.contains('\0')
+            || Path::new(trimmed_dir)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            def.download_dir
+        } else {
+            trimmed_dir.to_string()
+        };
+        let adaptive_max = self.adaptive_max_workers.clamp(1, 32);
+        let adaptive_min = self.adaptive_min_workers.clamp(1, adaptive_max);
+        Self {
+            download_dir: safe_dir,
+            max_concurrent: self.max_concurrent.clamp(1, 8),
+            global_workers: self.global_workers.clamp(1, 32),
+            chunk_size_bytes: if turbo_engine::chunk::is_supported_chunk_size(self.chunk_size_bytes)
+            {
+                self.chunk_size_bytes
+            } else {
+                CHUNK_SIZE_512K
+            },
+            worker_mode: if self.worker_mode == "fixed" {
+                "fixed".into()
+            } else {
+                "adaptive".into()
+            },
+            fixed_workers: self.fixed_workers.clamp(1, 32),
+            adaptive_min_workers: adaptive_min,
+            adaptive_max_workers: adaptive_max,
+            max_retries: self.max_retries.min(20),
+            auto_resume: self.auto_resume,
+            language: if self.language == "en" {
+                "en".into()
+            } else {
+                "ar".into()
+            },
+            theme: if self.theme == "light" {
+                "light".into()
+            } else {
+                "dark".into()
+            },
+            notifications: self.notifications,
+            verify_sha256: self.verify_sha256,
+            log_level: match self.log_level.as_str() {
+                "error" | "warn" | "info" | "debug" => self.log_level.clone(),
+                _ => "info".into(),
+            },
+            perf_monitoring: self.perf_monitoring,
+            organize_by_channel: self.organize_by_channel,
+            download_photos: self.download_photos,
+            download_albums: self.download_albums,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedTask {
     pub id: String,
@@ -398,7 +460,8 @@ impl AppDb {
         match conn.query_row("SELECT json FROM settings WHERE id = 1", [], |r| {
             r.get::<_, String>(0)
         }) {
-            Ok(json) => serde_json::from_str(&json)
+            Ok(json) => serde_json::from_str::<AppSettings>(&json)
+                .map(|s| s.sanitized())
                 .map_err(|e| format!("Corrupt settings JSON in SQLite: {e}")),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(AppSettings::default()),
             Err(e) => Err(format!("Failed reading settings from SQLite: {e}")),
@@ -407,13 +470,18 @@ impl AppDb {
 
     pub fn save_settings(&self, s: &AppSettings) -> Result<(), String> {
         let json = serde_json::to_string(s).map_err(|e| e.to_string())?;
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed starting settings transaction: {e}"))?;
+        tx.execute(
             "INSERT INTO settings (id, json) VALUES (1, ?1)
              ON CONFLICT(id) DO UPDATE SET json = excluded.json",
             params![json],
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("Failed persisting settings to SQLite: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Failed committing settings transaction: {e}"))?;
         Ok(())
     }
 
@@ -784,5 +852,87 @@ mod tests {
             classify_restored_task_action("completed", true),
             RestorePolicyAction::SkipAndCleanup
         );
+    }
+
+    #[test]
+    fn settings_all_19_fields_persist_across_reopen_and_wal_checkpoint() {
+        let tmp = std::env::temp_dir().join(format!(
+            "turbo_v12_settings_roundtrip_{}.sqlite3",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+
+        let custom = AppSettings {
+            download_dir: "D:\\TelegramArchive\\Media".into(),
+            max_concurrent: 6,
+            global_workers: 24,
+            chunk_size_bytes: turbo_engine::chunk::CHUNK_SIZE_1M,
+            worker_mode: "fixed".into(),
+            fixed_workers: 8,
+            adaptive_min_workers: 3,
+            adaptive_max_workers: 16,
+            max_retries: 11,
+            auto_resume: false,
+            language: "en".into(),
+            theme: "light".into(),
+            notifications: false,
+            verify_sha256: false,
+            log_level: "debug".into(),
+            perf_monitoring: false,
+            organize_by_channel: true,
+            download_photos: false,
+            download_albums: false,
+        };
+
+        {
+            let db = AppDb::open(&tmp).unwrap();
+            db.save_settings(&custom).unwrap();
+            db.checkpoint_wal().unwrap();
+        }
+
+        let reopened = AppDb::open(&tmp).unwrap();
+        let loaded = reopened.load_settings().unwrap();
+        assert_eq!(loaded.download_dir, custom.download_dir);
+        assert_eq!(loaded.max_concurrent, custom.max_concurrent);
+        assert_eq!(loaded.global_workers, custom.global_workers);
+        assert_eq!(loaded.chunk_size_bytes, custom.chunk_size_bytes);
+        assert_eq!(loaded.worker_mode, custom.worker_mode);
+        assert_eq!(loaded.fixed_workers, custom.fixed_workers);
+        assert_eq!(loaded.adaptive_min_workers, custom.adaptive_min_workers);
+        assert_eq!(loaded.adaptive_max_workers, custom.adaptive_max_workers);
+        assert_eq!(loaded.max_retries, custom.max_retries);
+        assert_eq!(loaded.auto_resume, custom.auto_resume);
+        assert_eq!(loaded.language, custom.language);
+        assert_eq!(loaded.theme, custom.theme);
+        assert_eq!(loaded.notifications, custom.notifications);
+        assert_eq!(loaded.verify_sha256, custom.verify_sha256);
+        assert_eq!(loaded.log_level, custom.log_level);
+        assert_eq!(loaded.perf_monitoring, custom.perf_monitoring);
+        assert_eq!(loaded.organize_by_channel, custom.organize_by_channel);
+        assert_eq!(loaded.download_photos, custom.download_photos);
+        assert_eq!(loaded.download_albums, custom.download_albums);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn corrupt_settings_json_returns_explicit_error_instead_of_silent_default() {
+        let tmp = std::env::temp_dir().join(format!(
+            "turbo_v12_settings_corrupt_{}.sqlite3",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        let db = AppDb::open(&tmp).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO settings (id, json) VALUES (1, '{not-valid-json')",
+                [],
+            )
+            .unwrap();
+        }
+        let err = db.load_settings().unwrap_err();
+        assert!(err.contains("Corrupt settings JSON"));
+        let _ = std::fs::remove_file(&tmp);
     }
 }

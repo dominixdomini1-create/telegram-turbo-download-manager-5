@@ -164,6 +164,42 @@ pub fn validate_restored_path(base_dir: &Path, candidate: &Path) -> Result<PathB
     safe_join(base_dir, rel).ok_or_else(|| "Restored path failed safe_join validation".into())
 }
 
+/// Validates a persisted task's destination path from SQLite on restart.
+/// Strictly blocks parent-dir traversal (`..`) and NUL bytes while allowing previously
+/// created downloads to resume in-place even after the user changes `download_dir`.
+pub fn validate_persisted_task_path(base_dir: &Path, candidate: &Path) -> Result<PathBuf, String> {
+    if candidate.as_os_str().is_empty()
+        || candidate.to_string_lossy().contains('\0')
+        || candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("Restored path contains unsafe traversal or NUL component".into());
+    }
+    if let Ok(inside) = validate_restored_path(base_dir, candidate) {
+        return Ok(inside);
+    }
+    if !candidate.is_absolute() || candidate.file_name().is_none() {
+        return Err(format!(
+            "Restored path '{}' is outside configured download_dir '{}' and not an absolute file path",
+            candidate.display(),
+            base_dir.display()
+        ));
+    }
+    let has_existing_parent = candidate.parent().is_some_and(|p| p.exists());
+    let has_existing_resume_artifact =
+        part_path(candidate).exists() || manifest_path(candidate).exists();
+    if has_existing_parent || has_existing_resume_artifact {
+        Ok(candidate.to_path_buf())
+    } else {
+        Err(format!(
+            "Restored path '{}' is outside configured download_dir '{}' and its directory no longer exists",
+            candidate.display(),
+            base_dir.display()
+        ))
+    }
+}
+
 pub struct AppState {
     pub app_data_dir: PathBuf,
     pub db: Arc<AppDb>,
@@ -258,16 +294,36 @@ impl AppState {
         let _ = self.db.checkpoint_wal();
     }
 
+    /// Single source of truth applying persisted or reset settings to live runtime components:
+    /// log filter, per-job worker/retry/chunk engine template, and global worker/concurrency gate.
+    pub fn apply_runtime_settings(&self, settings: &AppSettings) {
+        let clean = settings.sanitized();
+        self.set_log_level(&clean.log_level);
+        self.queue.update_engine_config(build_engine_config(&clean));
+        self.queue.reconfigure(QueueConfig {
+            max_concurrent: clean.max_concurrent,
+            global_workers: clean.global_workers,
+        });
+    }
+
     pub fn set_log_level(&self, level: &str) {
         *self.log_level.lock().unwrap() = level.to_string();
     }
 
     pub fn push_log(&self, line: &str) {
-        let max_rank = log_level_rank(&self.log_level.lock().unwrap());
+        Self::push_log_filtered(&self.logs, &self.log_level, line);
+    }
+
+    pub fn push_log_filtered(
+        logs_lock: &Arc<Mutex<Vec<String>>>,
+        level_lock: &Arc<Mutex<String>>,
+        line: &str,
+    ) {
+        let max_rank = log_level_rank(&level_lock.lock().unwrap());
         if line_severity_rank(line) > max_rank {
             return;
         }
-        Self::push_log_arc(&self.logs, line);
+        Self::push_log_arc(logs_lock, line);
     }
 
     pub fn push_log_arc(logs_lock: &Arc<Mutex<Vec<String>>>, line: &str) {
@@ -482,5 +538,77 @@ impl AppState {
             chunk_size: mf.chunk_size,
             ..Progress::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_log_filtered_strictly_enforces_configured_log_level() {
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let level = Arc::new(Mutex::new("error".to_string()));
+
+        AppState::push_log_filtered(&logs, &level, "DEBUG: verbose detail");
+        AppState::push_log_filtered(&logs, &level, "INFO: Completed download 'a.bin'.");
+        AppState::push_log_filtered(&logs, &level, "WARN: transient timeout");
+        AppState::push_log_filtered(&logs, &level, "ERROR: disk full");
+
+        let collected = logs.lock().unwrap().clone();
+        assert_eq!(collected.len(), 1);
+        assert!(collected[0].starts_with("ERROR:"));
+    }
+
+    #[test]
+    fn validate_persisted_task_path_preserves_paused_downloads_after_dir_change_and_blocks_traversal()
+    {
+        let base_old = std::env::temp_dir().join(format!("turbo_old_dir_{}", std::process::id()));
+        let base_new = std::env::temp_dir().join(format!("turbo_new_dir_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&base_old);
+        let _ = std::fs::create_dir_all(&base_new);
+
+        let old_file = base_old.join("paused_video.mkv");
+        assert!(validate_persisted_task_path(&base_new, &old_file).is_ok());
+
+        let traversal = base_new.join("..").join("escape.mkv");
+        assert!(validate_persisted_task_path(&base_new, &traversal).is_err());
+
+        let relative_outside = PathBuf::from("other/file.bin");
+        assert!(validate_persisted_task_path(&base_new, &relative_outside).is_err());
+
+        let _ = std::fs::remove_dir_all(&base_old);
+        let _ = std::fs::remove_dir_all(&base_new);
+    }
+
+    #[test]
+    fn app_state_initialize_and_apply_runtime_settings_enforce_persisted_values() {
+        let app_dir = std::env::temp_dir().join(format!("turbo_state_rt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&app_dir);
+
+        {
+            let state = AppState::initialize(app_dir.clone()).unwrap();
+            let custom = AppSettings {
+                max_concurrent: 5,
+                global_workers: 18,
+                worker_mode: "fixed".into(),
+                fixed_workers: 6,
+                log_level: "warn".into(),
+                ..AppSettings::default()
+            };
+            state.db.save_settings(&custom).unwrap();
+            state.apply_runtime_settings(&custom);
+            assert_eq!(state.queue.max_concurrent_limit(), 5);
+            assert_eq!(state.queue.global_workers_budget(), 18);
+            assert_eq!(*state.log_level.lock().unwrap(), "warn");
+        }
+
+        // Re-initialize from disk (simulating cold restart) -> runtime must hydrate persisted limits.
+        let restarted = AppState::initialize(app_dir.clone()).unwrap();
+        assert_eq!(restarted.queue.max_concurrent_limit(), 5);
+        assert_eq!(restarted.queue.global_workers_budget(), 18);
+        assert_eq!(*restarted.log_level.lock().unwrap(), "warn");
+
+        let _ = std::fs::remove_dir_all(&app_dir);
     }
 }

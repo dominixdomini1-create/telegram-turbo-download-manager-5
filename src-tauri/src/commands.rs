@@ -11,7 +11,7 @@ use turbo_engine::export::{
     ExportChatResult, ExportFilter, ExportMembersResult, ForwardResult, UploadResult,
 };
 use turbo_engine::manifest::{manifest_path, part_path};
-use turbo_engine::queue::{JobStatus, QueueConfig};
+use turbo_engine::queue::JobStatus;
 use turbo_engine::sanitize::sanitize_filename;
 use turbo_engine::telegram::{
     AutoRestoreResult, ChatsResponse, LiveAuthState, MediaPage, ResolvedLinkResult,
@@ -25,8 +25,7 @@ use crate::db::{
     RestorePolicyAction,
 };
 use crate::state::{
-    build_engine_config, validate_restored_path, AppState, EngineSnapshot, JobMeta,
-    UploadProgressView,
+    validate_persisted_task_path, AppState, EngineSnapshot, JobMeta, UploadProgressView,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -35,12 +34,6 @@ pub struct FullSessionDiagnostics {
     pub schema_version: i32,
     pub account_meta: Option<AccountMeta>,
     pub vault: SavedSessionDiagnostics,
-}
-
-#[derive(Clone, Copy)]
-struct MonitorOpts {
-    verify_sha: bool,
-    notifications: bool,
 }
 
 struct EnqueueRequest {
@@ -200,6 +193,7 @@ pub async fn auth_delete_all_data(state: State<'_, AppState>) -> Result<(), Stri
 
     let logout_res = state.tg.logout_with_options(true).await;
     let db_res = state.db.clear_all_user_data();
+    state.apply_runtime_settings(&AppSettings::default());
 
     match (logout_res, db_res) {
         (Ok(()), Ok(())) => Ok(()),
@@ -433,8 +427,9 @@ pub async fn tg_forward_messages(
     Ok(res)
 }
 
-/// Centralized, idempotent completion monitor with wired OS desktop notifications.
-fn spawn_job_monitor(app: AppHandle, state: &AppState, job_id: String, opts: MonitorOpts) {
+/// Centralized, idempotent completion monitor reading live persisted settings
+/// (`verify_sha256`, `notifications`, `log_level`) at completion/failure time.
+fn spawn_job_monitor(app: AppHandle, state: &AppState, job_id: String) {
     {
         let mut active = state.monitored_jobs.lock().unwrap();
         if !active.insert(job_id.clone()) {
@@ -455,6 +450,7 @@ fn spawn_job_monitor(app: AppHandle, state: &AppState, job_id: String, opts: Mon
     let monitored = state.monitored_jobs.clone();
     let shutting_down = state.shutting_down.clone();
     let logs = state.logs.clone();
+    let log_level = state.log_level.clone();
     let dpath = PathBuf::from(&meta.dest_path);
 
     tokio::spawn(async move {
@@ -470,7 +466,8 @@ fn spawn_job_monitor(app: AppHandle, state: &AppState, job_id: String, opts: Mon
                 avg_bps,
                 peak_bps: _,
             }) => {
-                let sha = if opts.verify_sha {
+                let live_settings = db.load_settings().unwrap_or_default();
+                let sha = if live_settings.verify_sha256 {
                     let p = dpath.clone();
                     match tokio::task::spawn_blocking(move || {
                         turbo_engine::hash::sha256_file_hex(&p)
@@ -479,15 +476,17 @@ fn spawn_job_monitor(app: AppHandle, state: &AppState, job_id: String, opts: Mon
                     {
                         Ok(Ok(hex_hash)) => Some(hex_hash),
                         Ok(Err(e)) => {
-                            AppState::push_log_arc(
+                            AppState::push_log_filtered(
                                 &logs,
+                                &log_level,
                                 &format!("ERROR computing SHA-256 for '{}': {e}", meta.filename),
                             );
                             None
                         }
                         Err(e) => {
-                            AppState::push_log_arc(
+                            AppState::push_log_filtered(
                                 &logs,
+                                &log_level,
                                 &format!("ERROR joining SHA-256 task for '{}': {e}", meta.filename),
                             );
                             None
@@ -517,8 +516,9 @@ fn spawn_job_monitor(app: AppHandle, state: &AppState, job_id: String, opts: Mon
                             break;
                         }
                         Err(e) => {
-                            AppState::push_log_arc(
+                            AppState::push_log_filtered(
                                 &logs,
+                                &log_level,
                                 &format!(
                                     "ERROR committing completed download (attempt {}): {e}",
                                     attempt + 1
@@ -529,11 +529,12 @@ fn spawn_job_monitor(app: AppHandle, state: &AppState, job_id: String, opts: Mon
                 }
                 if committed {
                     AppState::release_path_arc(&reserved, &dpath);
-                    AppState::push_log_arc(
+                    AppState::push_log_filtered(
                         &logs,
+                        &log_level,
                         &format!("INFO: Completed download '{}'.", rec.filename),
                     );
-                    if opts.notifications {
+                    if live_settings.notifications {
                         let _ = app
                             .notification()
                             .builder()
@@ -548,8 +549,9 @@ fn spawn_job_monitor(app: AppHandle, state: &AppState, job_id: String, opts: Mon
                 // `auto_resume: true` can resume automatically on next launch.
                 if !shutting_down.load(Ordering::SeqCst) {
                     if let Err(e) = db.update_task_state(&job_id, "paused") {
-                        AppState::push_log_arc(
+                        AppState::push_log_filtered(
                             &logs,
+                            &log_level,
                             &format!("ERROR persisting paused state: {e}"),
                         );
                     }
@@ -559,17 +561,23 @@ fn spawn_job_monitor(app: AppHandle, state: &AppState, job_id: String, opts: Mon
                 ref code,
                 ref message,
             }) => {
-                AppState::push_log_arc(
+                let live_settings = db.load_settings().unwrap_or_default();
+                AppState::push_log_filtered(
                     &logs,
+                    &log_level,
                     &format!(
                         "ERROR download '{}' failed ({code}): {message}",
                         meta.filename
                     ),
                 );
                 if let Err(e) = db.update_task_state(&job_id, "failed") {
-                    AppState::push_log_arc(&logs, &format!("ERROR persisting failed state: {e}"));
+                    AppState::push_log_filtered(
+                        &logs,
+                        &log_level,
+                        &format!("ERROR persisting failed state: {e}"),
+                    );
                 }
-                if opts.notifications {
+                if live_settings.notifications {
                     let _ = app
                         .notification()
                         .builder()
@@ -581,7 +589,11 @@ fn spawn_job_monitor(app: AppHandle, state: &AppState, job_id: String, opts: Mon
             Some(JobStatus::Cancelled) => {
                 AppState::release_path_arc(&reserved, &dpath);
                 if let Err(e) = db.delete_task(&job_id) {
-                    AppState::push_log_arc(&logs, &format!("ERROR deleting cancelled task: {e}"));
+                    AppState::push_log_filtered(
+                        &logs,
+                        &log_level,
+                        &format!("ERROR deleting cancelled task: {e}"),
+                    );
                 }
             }
             _ => {}
@@ -614,7 +626,7 @@ async fn enqueue_internal(
 
     let dest = match req.existing_dest {
         Some(p) => {
-            let safe = validate_restored_path(&base_dir, &p)?;
+            let safe = validate_persisted_task_path(&base_dir, &p)?;
             state.reserve_existing_path(&safe)?;
             safe
         }
@@ -699,15 +711,7 @@ async fn enqueue_internal(
     state.push_log(&format!(
         "INFO: Enqueued download '{raw_name}' ({size} bytes, chunk={task_chunk_size} B)."
     ));
-    spawn_job_monitor(
-        app.clone(),
-        state,
-        id.clone(),
-        MonitorOpts {
-            verify_sha: settings.verify_sha256,
-            notifications: settings.notifications,
-        },
-    );
+    spawn_job_monitor(app.clone(), state, id.clone());
 
     Ok(id)
 }
@@ -754,10 +758,20 @@ pub async fn dl_enqueue_link(
         );
     };
 
-    let use_album = include_album.unwrap_or(true) && resolved.album_items.len() > 1;
+    let settings = state.db.load_settings()?;
+    let use_album =
+        include_album.unwrap_or(settings.download_albums) && resolved.album_items.len() > 1;
     let mut enqueued_ids = Vec::new();
     if use_album {
-        for item in &resolved.album_items {
+        let filtered_items: Vec<_> = resolved
+            .album_items
+            .iter()
+            .filter(|item| settings.download_photos || item.media_kind != "photo")
+            .collect();
+        if filtered_items.is_empty() {
+            return Err("Photo downloads are disabled in Settings.".into());
+        }
+        for item in filtered_items {
             let job_id = enqueue_internal(
                 &app,
                 &state,
@@ -778,6 +792,14 @@ pub async fn dl_enqueue_link(
             enqueued_ids.push(job_id);
         }
     } else {
+        if !settings.download_photos
+            && resolved
+                .media_item
+                .as_ref()
+                .is_some_and(|m| m.media_kind == "photo")
+        {
+            return Err("Photo downloads are disabled in Settings.".into());
+        }
         let date_unix = resolved.media_item.as_ref().map(|m| m.date_unix);
         let job_id = enqueue_internal(
             &app,
@@ -904,7 +926,6 @@ pub fn dl_pause(state: State<'_, AppState>, id: String) -> Result<(), String> {
 
 #[tauri::command]
 pub fn dl_resume(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<bool, String> {
-    let settings = state.db.load_settings()?;
     let prev = state.queue.status(&id);
     let prev_label = match prev {
         Some(JobStatus::Failed { .. }) => "failed",
@@ -913,15 +934,7 @@ pub fn dl_resume(app: AppHandle, state: State<'_, AppState>, id: String) -> Resu
     state.db.update_task_state(&id, "queued")?;
     let ok = state.queue.resume(&id);
     if ok {
-        spawn_job_monitor(
-            app,
-            &state,
-            id,
-            MonitorOpts {
-                verify_sha: settings.verify_sha256,
-                notifications: settings.notifications,
-            },
-        );
+        spawn_job_monitor(app, &state, id);
     } else {
         let _ = state.db.update_task_state(&id, prev_label);
     }
@@ -949,7 +962,6 @@ pub fn dl_pause_all(state: State<'_, AppState>) -> Result<usize, String> {
 
 #[tauri::command]
 pub fn dl_resume_all(app: AppHandle, state: State<'_, AppState>) -> Result<usize, String> {
-    let settings = state.db.load_settings()?;
     let mut resumed = 0usize;
     for id in state.queue.list_ids() {
         let st = state.queue.status(&id);
@@ -960,15 +972,7 @@ pub fn dl_resume_all(app: AppHandle, state: State<'_, AppState>) -> Result<usize
             };
             if state.db.update_task_state(&id, "queued").is_ok() {
                 if state.queue.resume(&id) {
-                    spawn_job_monitor(
-                        app.clone(),
-                        &state,
-                        id,
-                        MonitorOpts {
-                            verify_sha: settings.verify_sha256,
-                            notifications: settings.notifications,
-                        },
-                    );
+                    spawn_job_monitor(app.clone(), &state, id);
                     resumed += 1;
                 } else {
                     let _ = state.db.update_task_state(&id, prev);
@@ -1064,6 +1068,16 @@ fn validate_settings(s: &AppSettings) -> Result<AppSettings, String> {
     if dir.is_empty() {
         return Err("Download destination folder cannot be empty.".into());
     }
+    if dir.contains('\0')
+        || PathBuf::from(dir)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(
+            "Download destination folder cannot contain parent traversal ('..') or NUL characters."
+                .into(),
+        );
+    }
     if !(1..=8).contains(&s.max_concurrent) {
         return Err("Concurrent downloads must be between 1 and 8.".into());
     }
@@ -1113,14 +1127,7 @@ pub fn update_settings(
 ) -> Result<AppSettings, String> {
     let validated = validate_settings(&settings)?;
     state.db.save_settings(&validated)?;
-    state.set_log_level(&validated.log_level);
-    state
-        .queue
-        .update_engine_config(build_engine_config(&validated));
-    state.queue.reconfigure(QueueConfig {
-        max_concurrent: validated.max_concurrent,
-        global_workers: validated.global_workers,
-    });
+    state.apply_runtime_settings(&validated);
     state.push_log(&format!(
         "INFO: Settings updated (chunk={} KiB, mode={}, global_workers={}, max_concurrent={}, organize={}).",
         validated.chunk_size_bytes / 1024,
@@ -1195,5 +1202,41 @@ pub fn sys_open_folder(state: State<'_, AppState>, path: String) -> Result<(), S
             .spawn()
             .map_err(|e| format!("Failed opening file manager: {e}"))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_settings_rejects_unsafe_paths_and_out_of_range_values() {
+        let valid = AppSettings::default();
+        assert!(validate_settings(&valid).is_ok());
+
+        let traversal = AppSettings {
+            download_dir: "C:\\Downloads\\..\\Windows".into(),
+            ..AppSettings::default()
+        };
+        assert!(validate_settings(&traversal).is_err());
+
+        let nul_path = AppSettings {
+            download_dir: "C:\\Downloads\\bad\0dir".into(),
+            ..AppSettings::default()
+        };
+        assert!(validate_settings(&nul_path).is_err());
+
+        let bad_chunk = AppSettings {
+            chunk_size_bytes: 123_456,
+            ..AppSettings::default()
+        };
+        assert!(validate_settings(&bad_chunk).is_err());
+
+        let inverted_adaptive = AppSettings {
+            adaptive_min_workers: 10,
+            adaptive_max_workers: 4,
+            ..AppSettings::default()
+        };
+        assert!(validate_settings(&inverted_adaptive).is_err());
     }
 }

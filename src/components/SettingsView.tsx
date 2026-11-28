@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Cpu,
@@ -12,13 +12,16 @@ import {
   Sliders,
   Sun,
   Trash2,
+  Undo2,
   Wrench,
 } from "lucide-react";
 import { useApp } from "../app/ctx";
 import {
+  areSettingsEqual,
   CHUNK_SIZE_OPTIONS,
   computeWorkerAllocation,
   DEFAULT_SETTINGS,
+  reconcileDraftWithPersisted,
   validateSettings,
 } from "../app/settingsLogic";
 import { tauriApi, type AppSettings, type LogLevel } from "../app/tauriBridge";
@@ -30,7 +33,9 @@ type SettingsSection = "general" | "downloads" | "performance" | "advanced";
 export function SettingsView() {
   const {
     settings,
+    settingsLoadError,
     applySettings,
+    reloadSettings,
     sessionDiagnostics,
     refreshSessionDiagnostics,
     setAuth,
@@ -42,20 +47,24 @@ export function SettingsView() {
   } = useApp();
   const [section, setSection] = useState<SettingsSection>("performance");
   const [draft, setDraft] = useState<AppSettings>(settings);
+  const prevPersistedRef = useRef<AppSettings>(settings);
   const [saveState, setSaveState] = useState<"idle" | "loading" | "success" | "error">("idle");
   const [backendError, setBackendError] = useState<string | null>(null);
   const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
   const [deletingAll, setDeletingAll] = useState(false);
 
-  // Sync draft when persisted settings change externally (e.g. header theme/lang switch)
+  // Reconcile draft cleanly when persisted settings actually change externally
+  // (e.g., startup hydration or sidebar theme/language toggle) WITHOUT wiping unsaved edits.
   useEffect(() => {
-    setDraft(settings);
+    const prevPersisted = prevPersistedRef.current;
+    if (areSettingsEqual(prevPersisted, settings)) {
+      return;
+    }
+    setDraft((cur) => reconcileDraftWithPersisted(cur, prevPersisted, settings));
+    prevPersistedRef.current = settings;
   }, [settings]);
 
-  const isDirty = useMemo(
-    () => JSON.stringify(draft) !== JSON.stringify(settings),
-    [draft, settings]
-  );
+  const isDirty = useMemo(() => !areSettingsEqual(draft, settings), [draft, settings]);
 
   const validationErrors = useMemo(() => validateSettings(draft), [draft]);
 
@@ -63,6 +72,8 @@ export function SettingsView() {
     switch (code) {
       case "empty_download_dir":
         return t.errEmptyDir;
+      case "unsafe_download_dir":
+        return t.errUnsafeDir;
       case "invalid_max_concurrent":
         return t.errInvalidConcurrent;
       case "invalid_global_workers":
@@ -127,7 +138,9 @@ export function SettingsView() {
     }
     setSaveState("loading");
     try {
-      await applySettings(draft);
+      const saved = await applySettings(draft);
+      prevPersistedRef.current = saved;
+      setDraft(saved);
       setSaveState("success");
       notify("success", t.setSavedOk);
       window.setTimeout(() => setSaveState("idle"), 2000);
@@ -137,6 +150,13 @@ export function SettingsView() {
       setSaveState("error");
       notify("error", msg);
     }
+  };
+
+  const handleDiscard = () => {
+    setBackendError(null);
+    setSaveState("idle");
+    setDraft(settings);
+    prevPersistedRef.current = settings;
   };
 
   const handleReset = () => {
@@ -154,8 +174,17 @@ export function SettingsView() {
     try {
       if (isTauri) {
         await tauriApi.authDeleteAllData();
+        await reloadSettings();
         await refreshSessionDiagnostics();
         await refreshSnapshot();
+      } else {
+        try {
+          localStorage.removeItem("telegram_turbo_v12_preview_settings");
+          localStorage.removeItem("telegram_turbo_v11_preview_settings");
+        } catch {
+          // ignore storage errors
+        }
+        await reloadSettings();
       }
       clearTelegramCache();
       setAuth({ step: "disconnected" });
@@ -186,6 +215,16 @@ export function SettingsView() {
           <p className="mt-0.5 text-sm text-slate-500 dark:text-slate-400">{t.setSubtitle}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {isDirty && (
+            <ActionButton
+              variant="ghost"
+              size="sm"
+              icon={<Undo2 className="w-3.5 h-3.5" />}
+              onClick={handleDiscard}
+            >
+              {t.btnDiscardChanges}
+            </ActionButton>
+          )}
           <ActionButton
             variant="secondary"
             size="sm"
@@ -232,7 +271,7 @@ export function SettingsView() {
       </div>
 
       {/* Validation / Backend Error Alert */}
-      {(validationErrors.length > 0 || backendError) && (
+      {(validationErrors.length > 0 || backendError || settingsLoadError) && (
         <div
           role="alert"
           className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-300 space-y-1"
@@ -247,6 +286,12 @@ export function SettingsView() {
             <div className="flex items-center gap-2">
               <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
               <span>{backendError}</span>
+            </div>
+          )}
+          {settingsLoadError && !backendError && (
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <span>{settingsLoadError}</span>
             </div>
           )}
         </div>
@@ -887,7 +932,7 @@ export function SettingsView() {
                     {t.authVaultSchemaVersion}
                   </span>
                   <span dir="ltr" className="font-mono font-semibold text-slate-800 dark:text-slate-200">
-                    v{sessionDiagnostics?.schema_version ?? 2} (WAL)
+                    v{sessionDiagnostics?.schema_version ?? 3} (WAL)
                   </span>
                 </div>
 

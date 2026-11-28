@@ -746,8 +746,20 @@ fn spawn_ticker(ctx: TickerCtx) -> JoinHandle<()> {
                 if last_cap != Some(c) {
                     last_cap = Some(c);
                     if cfg.adaptive {
-                        if c >= 1 {
-                            controller.lock().unwrap().set_max_workers(c);
+                        if c == 0 {
+                            target_tx.send_replace(0);
+                        } else {
+                            let ctrl_cur = {
+                                let mut ctrl = controller.lock().unwrap();
+                                ctrl.set_max_workers(c);
+                                ctrl.current()
+                            };
+                            target_tx.send_if_modified(|t| {
+                                let desired = if *t == 0 { ctrl_cur } else { (*t).min(ctrl_cur) };
+                                let ch = *t != desired;
+                                *t = desired;
+                                ch
+                            });
                         }
                     } else {
                         target_tx.send_replace(c);
@@ -980,7 +992,9 @@ async fn run(
                     continue;
                 }
                 if let Some(ref c) = cap_watcher {
-                    let desired = (*c.borrow()).min(max_spawnable);
+                    let desired = (*c.borrow())
+                        .min(cfg.per_job_worker_cap.unwrap_or(usize::MAX))
+                        .min(max_spawnable);
                     if desired > spawned && !*sh.drained.borrow() && *state.borrow() == RunState::Running {
                         for id in spawned..desired {
                             workers.spawn(worker(id, ctx.clone(), state.clone(), target_rx.clone(), cap_rx.clone(), tx.clone()));
