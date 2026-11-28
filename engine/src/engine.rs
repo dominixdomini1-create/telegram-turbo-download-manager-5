@@ -660,6 +660,7 @@ struct TickerCtx {
     ptx: watch::Sender<Progress>,
     target_tx: watch::Sender<usize>,
     cap_rx: Option<watch::Receiver<usize>>,
+    initial_cap: Option<usize>,
     plan: ChunkPlan,
     already_bytes: u64,
     controller: Arc<Mutex<AdaptiveController>>,
@@ -673,6 +674,7 @@ fn spawn_ticker(ctx: TickerCtx) -> JoinHandle<()> {
         ptx,
         target_tx,
         cap_rx,
+        initial_cap,
         plan,
         already_bytes,
         controller,
@@ -686,7 +688,7 @@ fn spawn_ticker(ctx: TickerCtx) -> JoinHandle<()> {
         let (mut ep_req, mut ep_fail, mut ep_to, mut ep_flood) =
             (0u64, 0u64, 0u64, sh.flood.triggers());
         let (mut instant, mut peak) = (0.0f64, 0.0f64);
-        let mut last_cap: Option<usize> = cap_rx.as_ref().map(|c| *c.borrow());
+        let mut last_cap: Option<usize> = initial_cap;
         loop {
             tick.tick().await;
             if let Some(ref c_rx) = cap_rx {
@@ -723,8 +725,10 @@ fn spawn_ticker(ctx: TickerCtx) -> JoinHandle<()> {
                     sh.flood.triggers(),
                 );
                 let flood_active = sh.flood.remaining().is_some();
-                // Skip epochs spent entirely inside a flood wait: they carry no throughput signal.
-                if !(flood_active && fl == ep_flood) {
+                let drained = *sh.drained.borrow();
+                // Skip epochs spent entirely inside a flood wait or after the chunk queue has
+                // drained: they carry no steady-state throughput signal.
+                if !drained && !(flood_active && fl == ep_flood) {
                     let s = EpochSample {
                         bytes_per_sec: (fetched - ep_b) as f64 / secs,
                         requests: req - ep_req,
@@ -844,12 +848,22 @@ async fn run(
         worker_bytes: (0..hard_cap).map(|_| AtomicU64::new(0)).collect(),
         drained: watch::channel(false).0,
     });
+    let controller_max = if cap_rx.is_some() {
+        initial_cap.clamp(cfg.min_workers, hard_cap)
+    } else {
+        cfg.max_workers
+    };
+    let initial_target = if cfg.adaptive {
+        cfg.start_workers.min(controller_max)
+    } else {
+        cfg.start_workers
+    };
     let controller = Arc::new(Mutex::new(AdaptiveController::new(AdaptiveConfig::new(
         cfg.min_workers,
-        cfg.start_workers,
-        cfg.max_workers,
+        initial_target,
+        controller_max,
     ))));
-    let (target_tx, target_rx) = watch::channel(cfg.start_workers);
+    let (target_tx, target_rx) = watch::channel(initial_target);
     let (tx, rx) = mpsc::channel::<(u32, Vec<u8>)>(cfg.channel_depth);
 
     let writer = {
@@ -865,6 +879,7 @@ async fn run(
         ptx: ptx.clone(),
         target_tx: target_tx.clone(),
         cap_rx: cap_rx.clone(),
+        initial_cap: cap_rx.as_ref().map(|_| initial_cap),
         plan,
         already_bytes,
         controller: controller.clone(),

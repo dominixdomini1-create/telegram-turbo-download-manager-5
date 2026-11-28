@@ -372,6 +372,11 @@ impl DownloadQueue {
             .map(|r| r.borrow().clone())
     }
 
+    #[cfg(test)]
+    fn subscribe_progress(&self, id: &str) -> Option<watch::Receiver<Progress>> {
+        self.job(id)?.progress.lock().unwrap().as_ref().cloned()
+    }
+
     pub fn list_ids(&self) -> Vec<String> {
         self.jobs.lock().unwrap().keys().cloned().collect()
     }
@@ -504,6 +509,8 @@ mod budget_tests {
     struct BarrierConcurrencySource {
         in_flight: Arc<AtomicUsize>,
         phase_peak: Arc<AtomicUsize>,
+        total_started: Arc<AtomicUsize>,
+        total_completed: Arc<AtomicUsize>,
         entered: Arc<Notify>,
         gate: watch::Receiver<bool>,
         per_chunk_delay: Duration,
@@ -515,6 +522,8 @@ mod budget_tests {
             let src = Arc::new(Self {
                 in_flight: Arc::new(AtomicUsize::new(0)),
                 phase_peak: Arc::new(AtomicUsize::new(0)),
+                total_started: Arc::new(AtomicUsize::new(0)),
+                total_completed: Arc::new(AtomicUsize::new(0)),
                 entered: Arc::new(Notify::new()),
                 gate: rx,
                 per_chunk_delay,
@@ -534,8 +543,11 @@ mod budget_tests {
                 let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
                 assert!(
                     !rem.is_zero(),
-                    "Timed out waiting for {target} in-flight fetches (saw {})",
-                    self.in_flight.load(SeqCst)
+                    "Timed out waiting for {target} in-flight fetches (saw {}, peak={}, started={}, completed={})",
+                    self.in_flight.load(SeqCst),
+                    self.phase_peak.load(SeqCst),
+                    self.total_started.load(SeqCst),
+                    self.total_completed.load(SeqCst),
                 );
                 let _ = tokio::time::timeout(rem, notified).await;
             }
@@ -548,6 +560,7 @@ mod budget_tests {
             &self,
             req: &crate::source::ChunkRequest,
         ) -> Result<Vec<u8>, crate::source::FetchError> {
+            self.total_started.fetch_add(1, SeqCst);
             let cur = self.in_flight.fetch_add(1, SeqCst) + 1;
             self.phase_peak.fetch_max(cur, SeqCst);
             self.entered.notify_waiters();
@@ -559,6 +572,7 @@ mod budget_tests {
             }
 
             self.in_flight.fetch_sub(1, SeqCst);
+            self.total_completed.fetch_add(1, SeqCst);
             self.entered.notify_waiters();
             Ok(vec![(req.index & 0xff) as u8; req.limit as usize])
         }
@@ -633,26 +647,61 @@ mod budget_tests {
         }
     }
 
-    /// Waits deterministically until `q.progress(id)` satisfies `pred` (timeout is deadlock guard only).
+    /// Waits deterministically via `watch::Receiver<Progress>` until `pred` holds
+    /// (timeout is deadlock guard only; fails fast if the job terminates early).
     async fn wait_for_progress(
         q: &DownloadQueue,
         id: &str,
         pred: impl Fn(&Progress) -> bool,
         timeout: Duration,
-    ) {
+    ) -> Progress {
         let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            if let Some(p) = q.progress(id) {
-                if pred(&p) {
-                    return;
-                }
+        let mut status_rx = q.subscribe_status(id).expect("job must exist in queue");
+        let mut progress_rx = loop {
+            if let Some(rx) = q.subscribe_progress(id) {
+                break rx;
             }
+            let st = status_rx.borrow().clone();
+            assert!(
+                matches!(st, JobStatus::Queued | JobStatus::Running),
+                "Job {id} terminated before attaching progress receiver: {st:?}"
+            );
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "Timed out waiting for job progress predicate on {id}"
+                "Timed out waiting for job {id} progress channel (status={st:?})"
             );
             tokio::task::yield_now().await;
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        loop {
+            let p = progress_rx.borrow_and_update().clone();
+            if pred(&p) {
+                return p;
+            }
+            let st = status_rx.borrow().clone();
+            assert!(
+                matches!(st, JobStatus::Queued | JobStatus::Running),
+                "Job {id} ended ({st:?}) before progress predicate matched (target={}, active={}, chunks={}/{})",
+                p.workers_target,
+                p.workers_active,
+                p.chunks_done,
+                p.chunks_total
+            );
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "Timed out waiting for job progress predicate on {id} (status={st:?}, target={}, active={}, chunks={}/{})",
+                p.workers_target,
+                p.workers_active,
+                p.chunks_done,
+                p.chunks_total
+            );
+            let _ = tokio::time::timeout(rem, async {
+                tokio::select! {
+                    _ = progress_rx.changed() => {}
+                    _ = status_rx.changed() => {}
+                }
+            })
+            .await;
         }
     }
 
@@ -711,20 +760,28 @@ mod budget_tests {
         );
     }
 
-    /// Deterministic V9-TEST-02 adaptive-mode integration test (zero arbitrary 120ms sleep):
-    /// Synchronizes directly on actual engine progress & concurrent fetches across grow (4 -> 12)
-    /// and shrink (12 -> 4).
+    /// Deterministic V9-TEST-02 adaptive-mode integration test (zero arbitrary sleeps):
+    /// Lets the adaptive controller probe to initial cap=4 on real chunk throughput, raises
+    /// global_workers 4 -> 12, then closes the barrier immediately upon observing target > 4 so
+    /// active workers deterministically accumulate to >= 5 simultaneous in-flight fetches before
+    /// releasing the barrier to verify clean completion within 12.
     #[tokio::test]
     async fn live_adaptive_mode_grows_above_4_and_completes_within_12() {
         let dir = tempfile::tempdir().unwrap();
-        let (src, _gate_tx) = BarrierConcurrencySource::new(Duration::from_millis(15));
+        let (src, gate_tx) = BarrierConcurrencySource::new(Duration::from_millis(10));
 
+        // 512 x 32 KiB chunks (16 MiB total) with 120ms epochs (~7–12 chunk round-trips/epoch on
+        // Linux and Windows) ensure clean adaptive throughput measurement without draining the
+        // queue before the barrier phase.
+        let chunk_size = 32 * 1024;
         let cfg = EngineConfig {
+            chunk_size,
             adaptive: true,
             start_workers: 2,
             max_workers: 4,
-            progress_interval: Duration::from_millis(10),
-            adapt_interval: Duration::from_millis(25),
+            manifest_interval: Duration::from_millis(250),
+            progress_interval: Duration::from_millis(20),
+            adapt_interval: Duration::from_millis(120),
             ..EngineConfig::default()
         };
 
@@ -740,29 +797,58 @@ mod budget_tests {
                 id: "adaptive-grow".into(),
                 source_id: "sim:adaptive-grow".into(),
                 dest: dir.path().join("adaptive_grow.bin"),
-                size: 80 * 512 * 1024,
+                size: 512 * chunk_size,
             },
             src.clone(),
         );
 
-        // Deterministically wait until adaptive controller probes up to cap=4
-        wait_for_progress(&q, &id, |p| p.workers_target >= 4, Duration::from_secs(5)).await;
-        assert!(src.phase_peak.load(SeqCst) <= 4);
+        // Phase 1: deterministically wait via watch channel until adaptive controller probes to cap=4
+        let p_cap4 =
+            wait_for_progress(&q, &id, |p| p.workers_target >= 4, Duration::from_secs(5)).await;
+        let grants_before = q.gate.active_grants();
+        assert_eq!(grants_before, vec![4]);
+        assert!(
+            src.phase_peak.load(SeqCst) <= 4,
+            "Phase 1 peak exceeded cap=4: peak={}, started={}",
+            src.phase_peak.load(SeqCst),
+            src.total_started.load(SeqCst)
+        );
 
-        // Raise global_workers 4 -> 12 and wait deterministically for target & actual fetches > 4
+        // Phase 2: raise global_workers 4 -> 12 and wait deterministically for adaptive target > 4
         q.reconfigure(QueueConfig {
             max_concurrent: 3,
             global_workers: 12,
         });
-        wait_for_progress(&q, &id, |p| p.workers_target > 4, Duration::from_secs(5)).await;
+        let grants_after = q.gate.active_grants();
+        assert_eq!(grants_after, vec![12]);
+        let p_grown =
+            wait_for_progress(&q, &id, |p| p.workers_target > 4, Duration::from_secs(5)).await;
+
+        // Hold fetches at the barrier so the remaining queue cannot drain out from under
+        // `wait_for_in_flight(5)` on coarse-timer platforms (e.g. Windows 15.625ms tick).
+        gate_tx.send_replace(false);
         src.wait_for_in_flight(5, Duration::from_secs(5)).await;
+        let in_flight_at_barrier = src.in_flight.load(SeqCst);
+        let started_at_barrier = src.total_started.load(SeqCst);
+        gate_tx.send_replace(true);
 
         let st = q.wait(&id).await.unwrap();
+        let final_peak = src.phase_peak.load(SeqCst);
+        eprintln!(
+            "live_adaptive_mode: cap4_target={}, grown_target={}, barrier_in_flight={}, started_at_barrier={}, completed={}, peak={}, status={:?}",
+            p_cap4.workers_target,
+            p_grown.workers_target,
+            in_flight_at_barrier,
+            started_at_barrier,
+            src.total_completed.load(SeqCst),
+            final_peak,
+            st
+        );
         assert!(matches!(st, JobStatus::Completed { .. }));
         assert!(
-            src.phase_peak.load(SeqCst) > 4 && src.phase_peak.load(SeqCst) <= 12,
+            final_peak > 4 && final_peak <= 12,
             "Expected adaptive mode to grow into 5..=12, saw peak {}",
-            src.phase_peak.load(SeqCst)
+            final_peak
         );
     }
 }
