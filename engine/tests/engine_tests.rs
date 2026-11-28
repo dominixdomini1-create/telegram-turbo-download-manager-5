@@ -771,15 +771,17 @@ async fn changing_global_chunk_size_keeps_resumed_task_safe_and_applies_to_new_t
     use turbo_engine::queue::{DownloadQueue, JobStatus, QueueConfig};
 
     let dir = tempfile::tempdir().unwrap();
-    let size = 6 * MIB + 4_096;
+    let size = 16 * MIB + 4_096;
     let src1 = Arc::new(MockSource::new(MockConfig {
-        latency: Duration::from_millis(8),
+        latency: Duration::from_millis(80),
         ..MockConfig::instant(71, size)
     }));
     let sp1 = spec(dir.path(), "resume_safe.bin", size);
 
     let mut base_cfg = cfg(2);
     base_cfg.chunk_size = CHUNK_SIZE_512K;
+    base_cfg.manifest_interval = Duration::ZERO;
+    base_cfg.per_job_worker_cap = Some(2);
     let queue = DownloadQueue::new(
         Engine::new(base_cfg.clone()),
         QueueConfig {
@@ -791,7 +793,7 @@ async fn changing_global_chunk_size_keeps_resumed_task_safe_and_applies_to_new_t
     let id1 = queue.add_with_chunk_size(sp1.clone(), src1.clone(), Some(CHUNK_SIZE_512K));
     assert_eq!(queue.job_chunk_size(&id1), Some(CHUNK_SIZE_512K));
 
-    // Wait until at least 1 chunk is persisted in the manifest, then pause.
+    // Wait until at least 1 chunk is durably persisted in the manifest, then pause.
     let mpath1 = manifest_path(&sp1.dest);
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
@@ -800,11 +802,17 @@ async fn changing_global_chunk_size_keeps_resumed_task_safe_and_applies_to_new_t
                 break;
             }
         }
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     queue.pause(&id1);
     let paused = queue.wait(&id1).await.unwrap();
-    assert!(matches!(paused, JobStatus::Paused));
+    assert!(
+        matches!(paused, JobStatus::Paused),
+        "expected JobStatus::Paused, got {paused:?}"
+    );
+    let saved_manifest = Manifest::load(&mpath1).unwrap().expect("manifest exists");
+    assert_eq!(saved_manifest.chunk_size, CHUNK_SIZE_512K);
+    assert!(!saved_manifest.done.is_empty());
 
     // Change global chunk size setting to 1 MiB for NEW downloads.
     let mut new_cfg = base_cfg.clone();
@@ -834,20 +842,23 @@ async fn resuming_existing_manifest_with_mismatched_chunk_size_returns_manifest_
     use turbo_engine::chunk::{CHUNK_SIZE_1M, CHUNK_SIZE_512K};
 
     let dir = tempfile::tempdir().unwrap();
-    let size = 4 * MIB;
-    let src = Arc::new(MockSource::new(MockConfig {
-        latency: Duration::from_millis(10),
+    let size = 16 * MIB;
+    let src_slow = Arc::new(MockSource::new(MockConfig {
+        latency: Duration::from_millis(80),
         ..MockConfig::instant(88, size)
     }));
     let sp = spec(dir.path(), "mismatch.bin", size);
 
-    // Run at 512 KiB and pause after persisting at least one chunk.
+    // Run at 512 KiB (32 chunks, ~1.28s total at 2 workers * 80ms) and flush each chunk
+    // immediately so pausing after the first persisted chunk always stops mid-download.
     let dl = Engine::new(EngineConfig {
         chunk_size: CHUNK_SIZE_512K,
+        manifest_interval: Duration::ZERO,
         ..cfg(2)
     })
-    .start(sp.clone(), src.clone());
+    .start(sp.clone(), src_slow);
     let mpath = manifest_path(&sp.dest);
+    let ppath = part_path(&sp.dest);
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if let Ok(Some(m)) = Manifest::load(&mpath) {
@@ -855,25 +866,99 @@ async fn resuming_existing_manifest_with_mismatched_chunk_size_returns_manifest_
                 break;
             }
         }
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     dl.pause();
     let out = dl.wait().await.unwrap();
-    assert!(matches!(out, Outcome::Paused(_)));
+    assert!(
+        matches!(out, Outcome::Paused(_)),
+        "expected Outcome::Paused, got {out:?}"
+    );
+    assert!(!sp.dest.exists(), "paused file must not be finalized");
 
-    // Attempting to resume the same destination/source/size with 1 MiB must error cleanly.
-    let err = Engine::new(EngineConfig {
+    let saved_manifest_bytes = std::fs::read(&mpath).unwrap();
+    let saved_manifest = Manifest::load(&mpath).unwrap().expect("manifest exists");
+    let saved_done = saved_manifest.done.len();
+    assert_eq!(saved_manifest.chunk_size, CHUNK_SIZE_512K);
+    assert!(
+        saved_done > 0 && (saved_done as u64) < size / CHUNK_SIZE_512K,
+        "expected partial manifest, got done={saved_done}"
+    );
+    assert_eq!(std::fs::metadata(&ppath).unwrap().len(), size);
+
+    // 1. Direct Engine resume with 1 MiB must fail explicitly with EngineError::Manifest.
+    let mismatch_res = Engine::new(EngineConfig {
         chunk_size: CHUNK_SIZE_1M,
         ..cfg(2)
     })
-    .start(sp.clone(), src)
+    .start(sp.clone(), instant_source(88, size))
     .wait()
-    .await
-    .unwrap_err();
+    .await;
+    let err = match mismatch_res {
+        Err(e) => e,
+        Ok(other) => panic!("expected EngineError::Manifest, got Ok({other:?})"),
+    };
     assert_eq!(err.code(), "manifest");
-    // Original manifest and partial data must remain intact for a valid 512 KiB resume.
+    let msg = err.user_message();
+    assert!(
+        msg.contains(&CHUNK_SIZE_512K.to_string()) && msg.contains(&CHUNK_SIZE_1M.to_string()),
+        "manifest error message must explain both chunk sizes: {msg}"
+    );
+
+    // 2. Through DownloadQueue, a mismatched chunk size must surface JobStatus::Failed { code: "manifest" }.
+    let queue = DownloadQueue::new(
+        Engine::new(EngineConfig {
+            chunk_size: CHUNK_SIZE_1M,
+            ..cfg(2)
+        }),
+        QueueConfig {
+            max_concurrent: 2,
+            global_workers: 4,
+        },
+    );
+    let qid = queue.add_with_chunk_size(sp.clone(), instant_source(88, size), Some(CHUNK_SIZE_1M));
+    let qstatus = queue.wait(&qid).await.unwrap();
+    match qstatus {
+        JobStatus::Failed { code, message } => {
+            assert_eq!(code, "manifest");
+            assert!(
+                message.contains(&CHUNK_SIZE_512K.to_string())
+                    && message.contains(&CHUNK_SIZE_1M.to_string()),
+                "queue failure message must preserve mismatch details: {message}"
+            );
+        }
+        other => panic!("expected JobStatus::Failed(manifest), got {other:?}"),
+    }
+
+    // 3. Original manifest and partial file must remain untouched and destination unfinalized.
+    assert!(!sp.dest.exists());
     assert!(mpath.exists());
-    assert!(part_path(&sp.dest).exists());
+    assert!(ppath.exists());
+    assert_eq!(
+        std::fs::read(&mpath).unwrap(),
+        saved_manifest_bytes,
+        "manifest bytes must remain intact after rejected mismatched resume"
+    );
+    assert_eq!(std::fs::metadata(&ppath).unwrap().len(), size);
+
+    // 4. Resuming with the original 512 KiB chunk size must succeed and reuse saved chunks.
+    let src_resume = instant_source(88, size);
+    let rep = completed(
+        Engine::new(EngineConfig {
+            chunk_size: CHUNK_SIZE_512K,
+            ..cfg(4)
+        })
+        .start(sp.clone(), src_resume.clone())
+        .wait()
+        .await,
+    );
+    assert_eq!(rep.resumed_chunks as usize, saved_done);
+    assert_eq!(
+        src_resume.distinct_chunks_requested() as u64,
+        size / CHUNK_SIZE_512K - saved_done as u64,
+        "valid resume must not re-download preserved chunks"
+    );
+    assert!(verify_file(&sp.dest, 88, size).unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
