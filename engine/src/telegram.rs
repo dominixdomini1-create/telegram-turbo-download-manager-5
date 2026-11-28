@@ -26,7 +26,7 @@ use grammers_client::types::media::Media;
 use grammers_client::types::photo_sizes::PhotoSize;
 use grammers_client::types::{Chat, InputMedia, InputMessage};
 use grammers_client::{Client, Config, InitParams, SignInError};
-use grammers_session::Session;
+use grammers_session::{PackedChat, Session};
 use grammers_tl_types as tl;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncSeekExt, ReadBuf};
@@ -971,6 +971,33 @@ impl TelegramSessionManager {
         self.logout_with_options(false).await
     }
 
+    /// Resolves a `Chat` peer from the in-memory dialog cache first, then an optional
+    /// persisted 17-byte `PackedChat` hex hint (preserving access_hash across restarts and
+    /// 6-day offline periods even for unjoined public channels or chats outside the top 200
+    /// dialogs), before falling back to `messages.getDialogs`.
+    async fn resolve_chat_with_hint(
+        &self,
+        client: &Client,
+        chat_id: i64,
+        peer_hex: Option<&str>,
+    ) -> Result<Chat, String> {
+        if let Some(cached) = self.dialogs.get_peer(chat_id).await {
+            return Ok(cached);
+        }
+        if let Some(hex_str) = peer_hex.filter(|s| !s.trim().is_empty()) {
+            if let Ok(packed) = decode_packed_chat_hex(hex_str) {
+                if packed.id == chat_id {
+                    if let Ok(chat) = client.unpack_chat(packed).await {
+                        let summary = summarize_chat(&chat, false);
+                        self.dialogs.upsert_peer(summary, chat.clone()).await;
+                        return Ok(chat);
+                    }
+                }
+            }
+        }
+        self.resolve_chat(client, chat_id).await
+    }
+
     /// Resolves a `Chat` peer from the in-memory dialog cache first to avoid calling
     /// `messages.getDialogs` on every channel click or download enqueue (V11/V12 FloodWait fix).
     async fn resolve_chat(&self, client: &Client, chat_id: i64) -> Result<Chat, String> {
@@ -1553,27 +1580,202 @@ impl TelegramSessionManager {
         })
     }
 
-    pub async fn build_chunk_source(
+    pub async fn build_chunk_source_with_hint(
         &self,
         chat_id: i64,
         message_id: i32,
-    ) -> Result<(Arc<dyn ChunkSource>, String, u64), String> {
+        peer_hex: Option<&str>,
+        expected_media_id: Option<i64>,
+        expected_size: Option<u64>,
+    ) -> Result<BuiltChunkSource, String> {
         let client = self
             .client
             .lock()
             .await
             .clone()
             .ok_or_else(|| "Not connected to Telegram".to_string())?;
-        let chat = self.resolve_chat(&client, chat_id).await?;
-        let (location, filename, size) = fetch_media_location(&client, &chat, message_id).await?;
+        let chat = self
+            .resolve_chat_with_hint(&client, chat_id, peer_hex)
+            .await?;
+        let (location, identity, filename) =
+            fetch_media_location(&client, &chat, message_id).await?;
+        if let Some(exp_id) = expected_media_id {
+            if identity.media_id != exp_id {
+                return Err(format!(
+                    "Remote Telegram media changed for chat {chat_id} message {message_id}: expected media_id={exp_id}, got {}",
+                    identity.media_id
+                ));
+            }
+        }
+        if let Some(exp_size) = expected_size {
+            if identity.size != exp_size {
+                return Err(format!(
+                    "Remote Telegram file size changed for chat {chat_id} message {message_id}: expected {exp_size} bytes, got {} bytes",
+                    identity.size
+                ));
+            }
+        }
+        let encoded_peer = encode_packed_chat_hex(chat.pack());
+        let media_id = identity.media_id;
+        let size = identity.size;
         let src = Arc::new(GrammersChunkSource {
             client,
             chat,
             message_id,
-            location: RwLock::new(location),
+            refresher: FileReferenceRefresher::new(location, identity),
             session_vault_path: self.session_vault_path.clone(),
         });
-        Ok((src, filename, size))
+        Ok(BuiltChunkSource {
+            source: src,
+            filename,
+            size,
+            media_id,
+            peer_hex: encoded_peer,
+        })
+    }
+
+    pub async fn build_chunk_source(
+        &self,
+        chat_id: i64,
+        message_id: i32,
+    ) -> Result<(Arc<dyn ChunkSource>, String, u64), String> {
+        let built = self
+            .build_chunk_source_with_hint(chat_id, message_id, None, None, None)
+            .await?;
+        Ok((built.source, built.filename, built.size))
+    }
+}
+
+/// Result of resolving a Telegram message into a resumable `ChunkSource` plus persistent peer/media identity.
+pub struct BuiltChunkSource {
+    pub source: Arc<dyn ChunkSource>,
+    pub filename: String,
+    pub size: u64,
+    pub media_id: i64,
+    pub peer_hex: String,
+}
+
+/// Immutable Telegram media identity verified across `FILE_REFERENCE_*` refreshes and app restarts
+/// so an edited or replaced message can never silently corrupt an existing `.part` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaIdentity {
+    pub media_kind: &'static str,
+    pub media_id: i64,
+    pub size: u64,
+}
+
+pub fn verify_media_identity(
+    expected: &MediaIdentity,
+    actual: &MediaIdentity,
+) -> Result<(), String> {
+    if expected.media_kind != actual.media_kind {
+        return Err(format!(
+            "Refreshed Telegram media kind changed (expected {}, got {})",
+            expected.media_kind, actual.media_kind
+        ));
+    }
+    if expected.media_id != actual.media_id {
+        return Err(format!(
+            "Refreshed Telegram media ID changed (expected {}, got {})",
+            expected.media_id, actual.media_id
+        ));
+    }
+    if expected.size != actual.size {
+        return Err(format!(
+            "Refreshed Telegram file size changed (expected {} bytes, got {} bytes)",
+            expected.size, actual.size
+        ));
+    }
+    Ok(())
+}
+
+/// Returns true for any Telegram `FILE_REFERENCE_*` error variant that requires refetching the
+/// parent message to obtain a fresh `file_reference` token.
+pub fn is_file_reference_error(msg: &str) -> bool {
+    msg.contains("FILE_REFERENCE_EXPIRED")
+        || msg.contains("FILE_REFERENCE_INVALID")
+        || msg.contains("FILE_REFERENCE_EMPTY")
+        || msg.contains("FILE_REFERENCE_")
+}
+
+/// Returns true when the Telegram authorization key or user session is permanently invalid.
+pub fn is_auth_invalid_error(msg: &str) -> bool {
+    msg.contains("AUTH_KEY_UNREGISTERED")
+        || msg.contains("SESSION_REVOKED")
+        || msg.contains("USER_DEACTIVATED")
+        || msg.contains("AUTH_KEY_DUPLICATED")
+}
+
+/// Returns true when the referenced message/channel/file is permanently inaccessible or deleted.
+pub fn is_permanent_media_error(msg: &str) -> bool {
+    msg.contains("CHANNEL_PRIVATE")
+        || msg.contains("MESSAGE_ID_INVALID")
+        || msg.contains("LOCATION_INVALID")
+        || msg.contains("FILE_ID_INVALID")
+}
+
+pub fn encode_packed_chat_hex(packed: PackedChat) -> String {
+    hex::encode(packed.to_bytes())
+}
+
+pub fn decode_packed_chat_hex(raw: &str) -> Result<PackedChat, String> {
+    let bytes = hex::decode(raw.trim()).map_err(|e| format!("Invalid peer_hex encoding: {e}"))?;
+    PackedChat::from_bytes(&bytes).map_err(|e| format!("Invalid PackedChat bytes: {e}"))
+}
+
+/// Single-flight, identity-verified file-reference holder shared across all parallel workers of a job.
+///
+/// When multiple workers simultaneously encounter `FILE_REFERENCE_EXPIRED`, only ONE worker
+/// executes the refresh RPC while concurrent workers await the lock and immediately observe the
+/// updated generation without issuing redundant `messages.getMessages` calls.
+pub struct FileReferenceRefresher<L: Clone> {
+    expected: MediaIdentity,
+    current: RwLock<(u64, L)>,
+    refresh_lock: Mutex<()>,
+}
+
+impl<L: Clone> FileReferenceRefresher<L> {
+    pub fn new(initial_location: L, expected: MediaIdentity) -> Self {
+        Self {
+            expected,
+            current: RwLock::new((0, initial_location)),
+            refresh_lock: Mutex::new(()),
+        }
+    }
+
+    pub async fn snapshot(&self) -> (u64, L) {
+        self.current.read().await.clone()
+    }
+
+    pub fn expected_identity(&self) -> &MediaIdentity {
+        &self.expected
+    }
+
+    /// Refreshes the stored location ONLY if no other worker has already advanced past `stale_gen`.
+    /// Verifies `MediaIdentity` before publishing the new location so a replaced/edited message is
+    /// rejected immediately instead of mixing bytes from a different file.
+    pub async fn refresh_if_stale<F, Fut>(
+        &self,
+        stale_gen: u64,
+        fetcher: F,
+    ) -> Result<(u64, L), String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(L, MediaIdentity), String>>,
+    {
+        let _guard = self.refresh_lock.lock().await;
+        {
+            let cur = self.current.read().await;
+            if cur.0 > stale_gen {
+                return Ok(cur.clone());
+            }
+        }
+        let (fresh_loc, actual_identity) = fetcher().await?;
+        verify_media_identity(&self.expected, &actual_identity)?;
+        let mut cur = self.current.write().await;
+        let next_gen = cur.0.saturating_add(1);
+        *cur = (next_gen, fresh_loc.clone());
+        Ok((next_gen, fresh_loc))
     }
 }
 
@@ -1841,7 +2043,7 @@ async fn fetch_media_location(
     client: &Client,
     chat: &Chat,
     message_id: i32,
-) -> Result<(tl::enums::InputFileLocation, String, u64), String> {
+) -> Result<(tl::enums::InputFileLocation, MediaIdentity, String), String> {
     let msgs = client
         .get_messages_by_id(chat, &[message_id])
         .await
@@ -1850,7 +2052,7 @@ async fn fetch_media_location(
         .into_iter()
         .flatten()
         .next()
-        .ok_or_else(|| format!("Message {message_id} not found"))?;
+        .ok_or_else(|| format!("Message {message_id} not found (deleted or inaccessible)"))?;
 
     match msg.media() {
         Some(Media::Document(doc)) => {
@@ -1862,16 +2064,24 @@ async fn fetch_media_location(
             } else {
                 doc.name().to_string()
             };
-            let size = doc.size().max(0) as u64;
-            Ok((location, filename, size))
+            let identity = MediaIdentity {
+                media_kind: "document",
+                media_id: doc.id(),
+                size: doc.size().max(0) as u64,
+            };
+            Ok((location, identity, filename))
         }
         Some(Media::Photo(photo)) => {
             let location = photo
                 .to_raw_input_location()
                 .ok_or_else(|| "Unable to resolve Telegram photo InputFileLocation".to_string())?;
             let filename = format!("photo_{}_{}.jpg", chat.id(), message_id);
-            let size = photo.size().max(0) as u64;
-            Ok((location, filename, size))
+            let identity = MediaIdentity {
+                media_kind: "photo",
+                media_id: photo.id(),
+                size: photo.size().max(0) as u64,
+            };
+            Ok((location, identity, filename))
         }
         _ => Err("Message does not contain a downloadable document or photo".into()),
     }
@@ -1881,13 +2091,51 @@ async fn fetch_media_location(
 /// - Supports both `Media::Document` and `Media::Photo`
 /// - Uses `invoke_in_dc(&request, dc_id)` (request-first order, F-NEW-01 fixed)
 /// - Persists updated DC authorization keys cleanly into the V12 session vault
-/// - Refreshes expired `FILE_REFERENCE_EXPIRED` automatically (F-013)
+/// - Refreshes expired `FILE_REFERENCE_*` via single-flight `FileReferenceRefresher` with
+///   immutable `MediaIdentity` (`media_kind`, `media_id`, `size`) verification and one clean retry
+///   without consuming chunk `max_retries`.
 pub struct GrammersChunkSource {
     client: Client,
     chat: Chat,
     message_id: i32,
-    location: RwLock<tl::enums::InputFileLocation>,
+    refresher: FileReferenceRefresher<tl::enums::InputFileLocation>,
     session_vault_path: PathBuf,
+}
+
+impl GrammersChunkSource {
+    async fn invoke_get_file(
+        &self,
+        loc: tl::enums::InputFileLocation,
+        req: &ChunkRequest,
+    ) -> Result<tl::enums::upload::File, grammers_client::InvocationError> {
+        let rpc = tl::functions::upload::GetFile {
+            precise: true,
+            cdn_supported: false,
+            location: loc,
+            offset: req.offset as i64,
+            limit: req.limit as i32,
+        };
+        match req.dc {
+            Some(dc) if dc > 0 => self.client.invoke_in_dc(&rpc, dc as i32).await,
+            _ => self.client.invoke(&rpc).await,
+        }
+    }
+
+    fn classify_rpc_error(msg: &str) -> FetchError {
+        if let Some(secs) = parse_flood_wait(msg) {
+            return FetchError::FloodWait { seconds: secs };
+        }
+        if let Some(dc) = parse_file_migrate(msg) {
+            return FetchError::FileMigrate { dc };
+        }
+        if is_auth_invalid_error(msg) {
+            return FetchError::AuthInvalid;
+        }
+        if is_permanent_media_error(msg) {
+            return FetchError::Fatal(msg.to_string());
+        }
+        FetchError::Transient(msg.to_string())
+    }
 }
 
 #[async_trait]
@@ -1895,10 +2143,14 @@ impl ChunkSource for GrammersChunkSource {
     async fn ensure_dc(&self, dc: u32) -> Result<(), FetchError> {
         let dc_i32 = i32::try_from(dc).map_err(|_| FetchError::Fatal("invalid DC id".into()))?;
         let ping = tl::functions::help::GetConfig {};
-        self.client
-            .invoke_in_dc(&ping, dc_i32)
-            .await
-            .map_err(|e| FetchError::Transient(format!("DC{dc} authorization failed: {e}")))?;
+        self.client.invoke_in_dc(&ping, dc_i32).await.map_err(|e| {
+            let msg = e.to_string();
+            if is_auth_invalid_error(&msg) {
+                FetchError::AuthInvalid
+            } else {
+                FetchError::Transient(format!("DC{dc} authorization failed: {msg}"))
+            }
+        })?;
         // Persist newly authorized DC keys into the V12 session vault safely.
         let bytes = self.client.session().save();
         let existing_meta = vault::inspect_session_vault(&self.session_vault_path);
@@ -1912,48 +2164,40 @@ impl ChunkSource for GrammersChunkSource {
     }
 
     async fn fetch(&self, req: &ChunkRequest) -> Result<Vec<u8>, FetchError> {
-        let loc = self.location.read().await.clone();
-        let rpc = tl::functions::upload::GetFile {
-            precise: true,
-            cdn_supported: false,
-            location: loc,
-            offset: req.offset as i64,
-            limit: req.limit as i32,
-        };
-        let res = match req.dc {
-            Some(dc) if dc > 0 => self.client.invoke_in_dc(&rpc, dc as i32).await,
-            _ => self.client.invoke(&rpc).await,
-        };
-        match res {
+        let (gen, loc) = self.refresher.snapshot().await;
+        match self.invoke_get_file(loc, req).await {
             Ok(tl::enums::upload::File::File(file)) => Ok(file.bytes),
             Ok(tl::enums::upload::File::CdnRedirect(_)) => Err(FetchError::CdnRedirect),
             Err(err) => {
                 let msg = err.to_string();
-                if let Some(secs) = parse_flood_wait(&msg) {
-                    return Err(FetchError::FloodWait { seconds: secs });
+                if is_file_reference_error(&msg) {
+                    let (_, fresh_loc) = self
+                        .refresher
+                        .refresh_if_stale(gen, || async {
+                            let (loc, identity, _filename) =
+                                fetch_media_location(&self.client, &self.chat, self.message_id)
+                                    .await?;
+                            Ok((loc, identity))
+                        })
+                        .await
+                        .map_err(|re| {
+                            if let Some(secs) = parse_flood_wait(&re) {
+                                FetchError::FloodWait { seconds: secs }
+                            } else if is_auth_invalid_error(&re) {
+                                FetchError::AuthInvalid
+                            } else {
+                                FetchError::Fatal(format!("FILE_REFERENCE refresh failed: {re}"))
+                            }
+                        })?;
+
+                    // Retry once immediately on the refreshed file_reference without burning max_retries.
+                    return match self.invoke_get_file(fresh_loc, req).await {
+                        Ok(tl::enums::upload::File::File(file)) => Ok(file.bytes),
+                        Ok(tl::enums::upload::File::CdnRedirect(_)) => Err(FetchError::CdnRedirect),
+                        Err(retry_err) => Err(Self::classify_rpc_error(&retry_err.to_string())),
+                    };
                 }
-                if let Some(dc) = parse_file_migrate(&msg) {
-                    return Err(FetchError::FileMigrate { dc });
-                }
-                if msg.contains("AUTH_KEY_UNREGISTERED") || msg.contains("SESSION_REVOKED") {
-                    return Err(FetchError::AuthInvalid);
-                }
-                if msg.contains("FILE_REFERENCE_EXPIRED") {
-                    match fetch_media_location(&self.client, &self.chat, self.message_id).await {
-                        Ok((fresh_loc, _, _)) => {
-                            *self.location.write().await = fresh_loc;
-                            return Err(FetchError::Transient(
-                                "FILE_REFERENCE_EXPIRED refreshed; retrying chunk".into(),
-                            ));
-                        }
-                        Err(re) => {
-                            return Err(FetchError::Fatal(format!(
-                                "FILE_REFERENCE_EXPIRED refresh failed: {re}"
-                            )));
-                        }
-                    }
-                }
-                Err(FetchError::Transient(msg))
+                Err(Self::classify_rpc_error(&msg))
             }
         }
     }
@@ -2221,5 +2465,124 @@ mod tests {
             .unwrap_err();
         assert!(net_err.contains("network disconnected"));
         assert!(fresh_cache.flood_wait_remaining().await.is_none());
+    }
+
+    #[test]
+    fn classifies_file_reference_auth_and_permanent_media_errors() {
+        assert!(is_file_reference_error(
+            "RPC error 400: FILE_REFERENCE_EXPIRED"
+        ));
+        assert!(is_file_reference_error("FILE_REFERENCE_INVALID"));
+        assert!(is_file_reference_error("FILE_REFERENCE_EMPTY"));
+        assert!(is_file_reference_error("FILE_REFERENCE_0_EXPIRED"));
+        assert!(!is_file_reference_error("FLOOD_WAIT_30"));
+
+        assert!(is_auth_invalid_error("AUTH_KEY_UNREGISTERED"));
+        assert!(is_auth_invalid_error("SESSION_REVOKED"));
+        assert!(is_auth_invalid_error("USER_DEACTIVATED"));
+        assert!(is_auth_invalid_error("AUTH_KEY_DUPLICATED"));
+
+        assert!(is_permanent_media_error("CHANNEL_PRIVATE"));
+        assert!(is_permanent_media_error("MESSAGE_ID_INVALID"));
+    }
+
+    #[test]
+    fn packed_chat_hex_round_trips_exact_access_hash() {
+        let packed = PackedChat {
+            ty: grammers_session::PackedType::Broadcast,
+            id: 1_987_654_321,
+            access_hash: Some(0x1122_3344_5566_7788),
+        };
+        let encoded = encode_packed_chat_hex(packed);
+        assert_eq!(encoded.len(), 34); // 17 bytes * 2 hex chars
+        let decoded = decode_packed_chat_hex(&encoded).unwrap();
+        assert_eq!(decoded.id, packed.id);
+        assert_eq!(decoded.access_hash, packed.access_hash);
+        assert_eq!(decoded.ty, packed.ty);
+    }
+
+    #[tokio::test]
+    async fn file_reference_refresher_deduplicates_12_concurrent_workers_into_one_rpc() {
+        let identity = MediaIdentity {
+            media_kind: "document",
+            media_id: 987_654_321,
+            size: 50 * 1024 * 1024 * 1024,
+        };
+        let refresher = Arc::new(FileReferenceRefresher::new(
+            "ref-v0".to_string(),
+            identity.clone(),
+        ));
+        let rpc_calls = Arc::new(AtomicUsize::new(0));
+        let (stale_gen, _) = refresher.snapshot().await;
+
+        let mut handles = Vec::new();
+        for _ in 0..12 {
+            let r = refresher.clone();
+            let calls = rpc_calls.clone();
+            let id = identity.clone();
+            handles.push(tokio::spawn(async move {
+                r.refresh_if_stale(stale_gen, move || async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    Ok(("ref-v1".to_string(), id))
+                })
+                .await
+            }));
+        }
+
+        for h in handles {
+            let (gen, loc) = h.await.unwrap().unwrap();
+            assert_eq!(gen, 1);
+            assert_eq!(loc, "ref-v1");
+        }
+        assert_eq!(
+            rpc_calls.load(Ordering::SeqCst),
+            1,
+            "12 concurrent FILE_REFERENCE_EXPIRED workers must coalesce into 1 refresh RPC"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_reference_refresher_rejects_changed_media_identity_without_mutating_location() {
+        let expected = MediaIdentity {
+            media_kind: "document",
+            media_id: 111,
+            size: 10_000,
+        };
+        let refresher = FileReferenceRefresher::new("ref-v0".to_string(), expected);
+        let (gen, _) = refresher.snapshot().await;
+
+        let err = refresher
+            .refresh_if_stale(gen, || async {
+                Ok((
+                    "ref-tampered".to_string(),
+                    MediaIdentity {
+                        media_kind: "document",
+                        media_id: 222,
+                        size: 10_000,
+                    },
+                ))
+            })
+            .await
+            .unwrap_err();
+        assert!(err.contains("media ID changed"));
+        let (after_gen, after_loc) = refresher.snapshot().await;
+        assert_eq!(after_gen, 0);
+        assert_eq!(after_loc, "ref-v0");
+
+        let size_err = refresher
+            .refresh_if_stale(gen, || async {
+                Ok((
+                    "ref-resized".to_string(),
+                    MediaIdentity {
+                        media_kind: "document",
+                        media_id: 111,
+                        size: 20_000,
+                    },
+                ))
+            })
+            .await
+            .unwrap_err();
+        assert!(size_err.contains("file size changed"));
     }
 }

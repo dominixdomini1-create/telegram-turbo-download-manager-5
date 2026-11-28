@@ -17,7 +17,37 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use turbo_engine::chunk::CHUNK_SIZE_512K;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 2;
+pub const CURRENT_SCHEMA_VERSION: i32 = 3;
+
+/// Deterministic restore action for a persisted SQLite task on application startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestorePolicyAction {
+    /// Automatically enqueue and start downloading (only when `auto_resume == true`).
+    RestoreQueued,
+    /// Restore into the download list in Paused state without starting network I/O.
+    RestorePaused,
+    /// Terminal task (`cancelled` or `completed`) that should be pruned from `tasks`.
+    SkipAndCleanup,
+}
+
+/// Evaluates startup task restoration policy from persisted SQLite `state` and `auto_resume`:
+/// - `queued` / `running` -> `RestoreQueued` when `auto_resume == true`, else `RestorePaused`
+/// - `paused` -> ALWAYS `RestorePaused` (respects explicit user pause across restarts/offline days)
+/// - `failed` -> `RestorePaused` (safe non-looping policy; user can click Resume after reviewing)
+/// - `cancelled` / `completed` -> `SkipAndCleanup`
+pub fn classify_restored_task_action(state: &str, auto_resume: bool) -> RestorePolicyAction {
+    match state.trim().to_ascii_lowercase().as_str() {
+        "cancelled" | "completed" => RestorePolicyAction::SkipAndCleanup,
+        "paused" | "failed" => RestorePolicyAction::RestorePaused,
+        _ => {
+            if auto_resume {
+                RestorePolicyAction::RestoreQueued
+            } else {
+                RestorePolicyAction::RestorePaused
+            }
+        }
+    }
+}
 
 fn default_chunk_size_bytes() -> u64 {
     CHUNK_SIZE_512K
@@ -138,6 +168,10 @@ pub struct PersistedTask {
     #[serde(default = "default_chunk_size_bytes")]
     pub chunk_size: u64,
     pub state: String,
+    #[serde(default)]
+    pub peer_hex: Option<String>,
+    #[serde(default)]
+    pub media_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,7 +275,9 @@ impl AppDb {
                  dest_path TEXT NOT NULL,
                  size_bytes INTEGER NOT NULL,
                  chunk_size INTEGER NOT NULL DEFAULT 524288,
-                 state TEXT NOT NULL
+                 state TEXT NOT NULL,
+                 peer_hex TEXT,
+                 media_id INTEGER
              );
              CREATE TABLE IF NOT EXISTS history (
                  id TEXT PRIMARY KEY,
@@ -306,12 +342,48 @@ impl AppDb {
             .map_err(|e| format!("Failed recording migration v2: {e}"))?;
         }
 
+        // Migration v3 (V12 Long-Term Resume): Persist `peer_hex` (PackedChat access_hash) and
+        // `media_id` (Telegram document/photo ID) so multi-day offline resume never loses peer
+        // resolution for unjoined public channels or deep dialogs and verifies remote identity.
+        if from_version < 3 {
+            let cols = {
+                let mut stmt = tx
+                    .prepare("PRAGMA table_info(tasks)")
+                    .map_err(|e| e.to_string())?;
+                stmt.query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?
+            };
+            if !cols.iter().any(|c| c == "peer_hex") {
+                tx.execute("ALTER TABLE tasks ADD COLUMN peer_hex TEXT", [])
+                    .map_err(|e| format!("Failed migrating tasks.peer_hex column: {e}"))?;
+            }
+            if !cols.iter().any(|c| c == "media_id") {
+                tx.execute("ALTER TABLE tasks ADD COLUMN media_id INTEGER", [])
+                    .map_err(|e| format!("Failed migrating tasks.media_id column: {e}"))?;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at, description)
+                 VALUES (3, ?1, 'V12 tasks.peer_hex and tasks.media_id for long-term resume')",
+                params![now_unix()],
+            )
+            .map_err(|e| format!("Failed recording migration v3: {e}"))?;
+        }
+
         tx.execute_batch(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION};"))
             .map_err(|e| format!("Failed setting PRAGMA user_version: {e}"))?;
 
         tx.commit()
             .map_err(|e| format!("Failed committing SQLite migration transaction: {e}"))?;
         Ok(())
+    }
+
+    /// Flushes and truncates the SQLite WAL file into the main database file on clean shutdown.
+    pub fn checkpoint_wal(&self) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| format!("Failed checkpointing SQLite WAL: {e}"))
     }
 
     pub fn schema_version(&self) -> Result<i32, String> {
@@ -426,8 +498,8 @@ impl AppDb {
     pub fn upsert_task(&self, t: &PersistedTask) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT OR REPLACE INTO tasks (id, chat_id, message_id, filename, dest_path, size_bytes, chunk_size, state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT OR REPLACE INTO tasks (id, chat_id, message_id, filename, dest_path, size_bytes, chunk_size, state, peer_hex, media_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 t.id,
                 t.chat_id,
@@ -436,7 +508,9 @@ impl AppDb {
                 t.dest_path,
                 t.size_bytes as i64,
                 t.chunk_size as i64,
-                t.state
+                t.state,
+                t.peer_hex,
+                t.media_id
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -492,7 +566,7 @@ impl AppDb {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT id, chat_id, message_id, filename, dest_path, size_bytes, chunk_size, state FROM tasks",
+                "SELECT id, chat_id, message_id, filename, dest_path, size_bytes, chunk_size, state, peer_hex, media_id FROM tasks",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -511,6 +585,8 @@ impl AppDb {
                         .map(|v| v as u64)
                         .unwrap_or(CHUNK_SIZE_512K),
                     state: r.get(7)?,
+                    peer_hex: r.get(8)?,
+                    media_id: r.get(9)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -640,8 +716,73 @@ mod tests {
         let meta = db.load_account_meta().unwrap().unwrap();
         assert_eq!(meta.api_id, 12345);
         assert_eq!(meta.account_id, 999);
+        assert_eq!(tasks[0].peer_hex, None);
+        assert_eq!(tasks[0].media_id, None);
+
+        // Verify v3 peer_hex + media_id persistence across WAL checkpoint and reopen.
+        db.upsert_task(&PersistedTask {
+            id: "t50gb".into(),
+            chat_id: 1_999_888_777,
+            message_id: 42,
+            filename: "dataset_50gb.tar".into(),
+            dest_path: "C:\\Downloads\\dataset_50gb.tar".into(),
+            size_bytes: 50 * 1024 * 1024 * 1024,
+            chunk_size: CHUNK_SIZE_512K,
+            state: "queued".into(),
+            peer_hex: Some("0123456789abcdef0123456789abcdef01".into()),
+            media_id: Some(777_888_999),
+        })
+        .unwrap();
+        db.checkpoint_wal().unwrap();
+        drop(db);
+
+        let reopened = AppDb::open(&tmp).unwrap();
+        let all = reopened.list_pending_tasks().unwrap();
+        let big = all.iter().find(|t| t.id == "t50gb").unwrap();
+        assert_eq!(big.size_bytes, 50 * 1024 * 1024 * 1024);
+        assert_eq!(
+            big.peer_hex.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01")
+        );
+        assert_eq!(big.media_id, Some(777_888_999));
 
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&bak);
+    }
+
+    #[test]
+    fn restore_policy_enforces_auto_resume_rules_for_all_task_states() {
+        assert_eq!(
+            classify_restored_task_action("queued", true),
+            RestorePolicyAction::RestoreQueued
+        );
+        assert_eq!(
+            classify_restored_task_action("running", true),
+            RestorePolicyAction::RestoreQueued
+        );
+        assert_eq!(
+            classify_restored_task_action("queued", false),
+            RestorePolicyAction::RestorePaused
+        );
+        assert_eq!(
+            classify_restored_task_action("paused", true),
+            RestorePolicyAction::RestorePaused
+        );
+        assert_eq!(
+            classify_restored_task_action("paused", false),
+            RestorePolicyAction::RestorePaused
+        );
+        assert_eq!(
+            classify_restored_task_action("failed", true),
+            RestorePolicyAction::RestorePaused
+        );
+        assert_eq!(
+            classify_restored_task_action("cancelled", true),
+            RestorePolicyAction::SkipAndCleanup
+        );
+        assert_eq!(
+            classify_restored_task_action("completed", true),
+            RestorePolicyAction::SkipAndCleanup
+        );
     }
 }

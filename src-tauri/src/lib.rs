@@ -57,9 +57,10 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
-            // Safe shutdown: persist session state and disconnect WITHOUT calling Telegram sign_out().
+            // Safe shutdown: flush active download writers & manifests, persist session state
+            // without calling Telegram sign_out(), and checkpoint SQLite WAL.
             if let Some(state) = app_handle.try_state::<state::AppState>() {
-                tauri::async_runtime::block_on(state.tg.shutdown_disconnect());
+                tauri::async_runtime::block_on(state.shutdown_gracefully());
             }
         }
     });

@@ -34,6 +34,33 @@ pub fn part_path(dest: &Path) -> PathBuf {
 pub fn manifest_path(dest: &Path) -> PathBuf {
     with_suffix(dest, ".manifest")
 }
+/// `filename.ext` -> `filename.ext.manifest.bak`
+pub fn manifest_backup_path(dest: &Path) -> PathBuf {
+    with_suffix(dest, ".manifest.bak")
+}
+/// `filename.ext` -> `filename.ext.manifest.tmp`
+pub fn manifest_temp_path(dest: &Path) -> PathBuf {
+    with_suffix(dest, ".manifest.tmp")
+}
+
+/// Removes `.manifest`, `.manifest.bak`, and `.manifest.tmp` cleanly on cancel or finalization.
+pub fn remove_manifest_files(dest: &Path) {
+    let _ = fs::remove_file(manifest_path(dest));
+    let _ = fs::remove_file(manifest_backup_path(dest));
+    let _ = fs::remove_file(manifest_temp_path(dest));
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ManifestLoad {
+    /// Neither primary `.manifest` nor `.manifest.bak` exists.
+    Missing,
+    /// Primary `.manifest` loaded cleanly with a supported version.
+    Valid(Manifest),
+    /// Primary `.manifest` was missing/corrupted/truncated, but `.manifest.bak` recovered validly.
+    RecoveredFromBackup(Manifest),
+    /// `.manifest` exists on disk but is corrupted/unreadable and no valid `.manifest.bak` exists.
+    Corrupted(String),
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -46,6 +73,26 @@ pub struct Manifest {
     pub created_unix: u64,
     /// chunk index -> CRC-32 of its bytes; present only for chunks durably on disk.
     pub done: BTreeMap<u32, u32>,
+}
+
+fn parse_valid_manifest(bytes: &[u8]) -> Result<Manifest, String> {
+    if bytes.is_empty() {
+        return Err("manifest file is empty (0 bytes)".into());
+    }
+    let m: Manifest = serde_json::from_slice(bytes).map_err(|e| format!("invalid JSON: {e}"))?;
+    if m.version != MANIFEST_VERSION {
+        return Err(format!(
+            "unsupported manifest version {} (supported: {MANIFEST_VERSION})",
+            m.version
+        ));
+    }
+    Ok(m)
+}
+
+fn write_and_sync_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut f = fs::File::create(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
 }
 
 impl Manifest {
@@ -72,24 +119,89 @@ impl Manifest {
             && self.chunk_size == chunk_size
     }
 
-    /// A missing or unparsable manifest yields `Ok(None)`: the safe answer is "start fresh".
-    pub fn load(path: &Path) -> Result<Option<Self>, EngineError> {
+    /// Total bytes represented by recorded chunks in this manifest (unverified until `verify_done`).
+    pub fn recorded_bytes(&self, plan: &ChunkPlan) -> u64 {
+        self.done
+            .keys()
+            .filter(|&&i| i < plan.count())
+            .map(|&i| plan.len(i))
+            .sum()
+    }
+
+    /// Loads the manifest with automatic `.bak` fallback and explicit corruption reporting so
+    /// callers NEVER silently truncate an existing `.part` file when `.manifest` is damaged.
+    pub fn load_recoverable(path: &Path) -> Result<ManifestLoad, EngineError> {
+        let bak = with_suffix(path, ".bak");
         match fs::read(path) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Ok(bytes) => match parse_valid_manifest(&bytes) {
+                Ok(m) => Ok(ManifestLoad::Valid(m)),
+                Err(primary_err) => {
+                    if let Ok(bak_bytes) = fs::read(&bak) {
+                        if let Ok(m) = parse_valid_manifest(&bak_bytes) {
+                            return Ok(ManifestLoad::RecoveredFromBackup(m));
+                        }
+                    }
+                    Ok(ManifestLoad::Corrupted(primary_err))
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Ok(bak_bytes) = fs::read(&bak) {
+                    if let Ok(m) = parse_valid_manifest(&bak_bytes) {
+                        return Ok(ManifestLoad::RecoveredFromBackup(m));
+                    }
+                }
+                Ok(ManifestLoad::Missing)
+            }
             Err(e) => Err(EngineError::from_io(e)),
         }
     }
 
+    /// A missing or unparsable manifest yields `Ok(None)` (or recovers from `.bak` if present).
+    pub fn load(path: &Path) -> Result<Option<Self>, EngineError> {
+        match Self::load_recoverable(path)? {
+            ManifestLoad::Valid(m) | ManifestLoad::RecoveredFromBackup(m) => Ok(Some(m)),
+            ManifestLoad::Missing | ManifestLoad::Corrupted(_) => Ok(None),
+        }
+    }
+
+    /// Crash-safe atomic manifest persistence with verified `.bak` preservation and Windows
+    /// replace-contention fallback:
+    /// 1. Writes JSON to `<path>.tmp` and calls `sync_all()`.
+    /// 2. If `<path>` already contains a valid manifest, copies & syncs it to `<path>.bak`.
+    /// 3. Renames `<path>.tmp` -> `<path>` (falling back to safe swap via `.bak` on Windows).
     pub fn save_atomic(&self, path: &Path) -> io::Result<()> {
         let tmp = with_suffix(path, ".tmp");
+        let bak = with_suffix(path, ".bak");
         let json = serde_json::to_vec(self).map_err(io::Error::other)?;
-        {
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(&json)?;
-            f.sync_all()?;
+        write_and_sync_file(&tmp, &json)?;
+
+        let had_valid_primary = match fs::read(path) {
+            Ok(existing) if parse_valid_manifest(&existing).is_ok() => {
+                write_and_sync_file(&bak, &existing)?;
+                true
+            }
+            _ => false,
+        };
+
+        match fs::rename(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(first_err) => {
+                if had_valid_primary && bak.exists() {
+                    let _ = fs::remove_file(path);
+                    match fs::rename(&tmp, path) {
+                        Ok(()) => Ok(()),
+                        Err(second_err) => {
+                            let _ = fs::copy(&bak, path);
+                            let _ = fs::remove_file(&tmp);
+                            Err(second_err)
+                        }
+                    }
+                } else {
+                    let _ = fs::remove_file(&tmp);
+                    Err(first_err)
+                }
+            }
         }
-        fs::rename(&tmp, path)
     }
 }
 

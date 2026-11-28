@@ -250,6 +250,35 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return () => window.clearInterval(timer);
   }, [isTauri, notify, refreshSessionDiagnostics, refreshSnapshot]);
 
+  // Retry saved DPAPI session restore automatically when OS connectivity returns after an offline boot
+  useEffect(() => {
+    if (!isTauri || auth.step !== "disconnected") return;
+    let retrying = false;
+    const onOnline = async () => {
+      if (retrying) return;
+      retrying = true;
+      setAutoRestoring(true);
+      try {
+        const res = await tauriApi.authAutoRestore();
+        setAuth(res.state);
+        if (res.restored && res.state.step === "ready") {
+          setAuthRestoreError(null);
+          notify("success", dict[settings.language === "en" ? "en" : "ar"].authSessionRestored);
+        } else if (res.error) {
+          setAuthRestoreError(res.error);
+        }
+        await refreshSessionDiagnostics();
+      } catch (e) {
+        setAuthRestoreError(String(e));
+      } finally {
+        setAutoRestoring(false);
+        retrying = false;
+      }
+    };
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, [isTauri, auth.step, notify, refreshSessionDiagnostics, settings.language]);
+
   // Auto-restore pending tasks once Telegram auth becomes ready
   useEffect(() => {
     if (!isTauri || auth.step !== "ready" || restoredPendingRef.current) return;

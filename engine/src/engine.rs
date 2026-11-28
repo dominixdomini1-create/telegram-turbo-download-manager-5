@@ -27,7 +27,10 @@ use crate::chunk::{ChunkPlan, CHUNK_SIZE};
 use crate::dc::{DcManager, DcStats};
 use crate::error::EngineError;
 use crate::flood::FloodGate;
-use crate::manifest::{manifest_path, part_path, verify_done, ChunkStatus, ChunkTable, Manifest};
+use crate::manifest::{
+    manifest_path, part_path, remove_manifest_files, verify_done, ChunkStatus, ChunkTable,
+    Manifest, ManifestLoad,
+};
 use crate::metrics::Metrics;
 use crate::partfile::{default_opener, PartFile, PartOpener};
 use crate::source::{ChunkRequest, ChunkSource, FetchError};
@@ -350,8 +353,26 @@ fn prepare(
     let mpath = manifest_path(&spec.dest);
 
     let part_len = std::fs::metadata(&part).map(|m| m.len()).ok();
-    let loaded = Manifest::load(&mpath)?;
+    let (loaded, recovered_from_backup) = match Manifest::load_recoverable(&mpath)? {
+        ManifestLoad::Missing => (None, false),
+        ManifestLoad::Valid(m) => (Some(m), false),
+        ManifestLoad::RecoveredFromBackup(m) => (Some(m), true),
+        ManifestLoad::Corrupted(reason) => {
+            if part_len.is_some_and(|len| len > 0) {
+                return Err(EngineError::Manifest(format!(
+                    "existing partial download manifest is corrupted ({reason}) and no valid backup was found; existing partial file was preserved untouched"
+                )));
+            }
+            (None, false)
+        }
+    };
     if let Some(ref existing) = loaded {
+        if existing.source_id == spec.source_id && existing.file_size != spec.size {
+            return Err(EngineError::Manifest(format!(
+                "existing partial download manifest expects {} bytes for '{}', but requested file is {} bytes; preserving existing partial file untouched",
+                existing.file_size, spec.source_id, spec.size
+            )));
+        }
         if existing.source_id == spec.source_id
             && existing.file_size == spec.size
             && existing.chunk_size != plan.chunk()
@@ -363,9 +384,16 @@ fn prepare(
             )));
         }
     }
+    let part_usable = part_len.is_some_and(|len| {
+        if spec.size == 0 {
+            len == 0
+        } else {
+            len > 0 && len <= spec.size
+        }
+    });
     let reusable = loaded
         .filter(|m| m.compatible(&spec.source_id, spec.size, plan.chunk()))
-        .filter(|_| part_len == Some(spec.size));
+        .filter(|_| part_usable);
     let fresh = reusable.is_none();
     let mut manifest = reusable
         .unwrap_or_else(|| Manifest::new(&spec.source_id, spec.size, plan.chunk(), &spec.dest));
@@ -385,9 +413,11 @@ fn prepare(
     } else if cfg.verify_on_resume {
         corrupted =
             verify_done(&mut *pf, plan, &mut manifest, &mut table).map_err(EngineError::from_io)?;
-        if corrupted > 0 {
+        if corrupted > 0 || recovered_from_backup {
             manifest.save_atomic(&mpath).map_err(EngineError::from_io)?;
         }
+    } else if recovered_from_backup {
+        manifest.save_atomic(&mpath).map_err(EngineError::from_io)?;
     }
     Ok(Prepared {
         pf,
@@ -1024,7 +1054,7 @@ async fn run(
     if final_state == RunState::Cancelled {
         drop(pf);
         let _ = std::fs::remove_file(&part);
-        let _ = std::fs::remove_file(&mpath);
+        remove_manifest_files(&spec.dest);
         return Ok(Outcome::Cancelled);
     }
     if let Some(e) = sh.abort_err.lock().unwrap().take() {
@@ -1075,7 +1105,7 @@ async fn run(
             return Err(EngineError::DestinationExists(dest));
         }
         std::fs::rename(&part2, &dest).map_err(EngineError::from_io)?;
-        let _ = std::fs::remove_file(&mpath2);
+        remove_manifest_files(&dest);
         Ok(())
     })
     .await

@@ -1,5 +1,6 @@
 use std::path::{Component, PathBuf};
 use std::process::Command;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -9,6 +10,7 @@ use turbo_engine::chunk::is_supported_chunk_size;
 use turbo_engine::export::{
     ExportChatResult, ExportFilter, ExportMembersResult, ForwardResult, UploadResult,
 };
+use turbo_engine::manifest::{manifest_path, part_path};
 use turbo_engine::queue::{JobStatus, QueueConfig};
 use turbo_engine::sanitize::sanitize_filename;
 use turbo_engine::telegram::{
@@ -18,7 +20,10 @@ use turbo_engine::telegram::{
 use turbo_engine::JobSpec;
 use uuid::Uuid;
 
-use crate::db::{AccountMeta, AppSettings, HistoryRecord, PersistedTask};
+use crate::db::{
+    classify_restored_task_action, AccountMeta, AppSettings, HistoryRecord, PersistedTask,
+    RestorePolicyAction,
+};
 use crate::state::{
     build_engine_config, validate_restored_path, AppState, EngineSnapshot, JobMeta,
     UploadProgressView,
@@ -42,6 +47,9 @@ struct EnqueueRequest {
     existing_id: Option<String>,
     existing_dest: Option<PathBuf>,
     existing_chunk_size: Option<u64>,
+    existing_peer_hex: Option<String>,
+    existing_media_id: Option<i64>,
+    existing_size: Option<u64>,
     start_paused: bool,
     chat_id: i64,
     message_id: i32,
@@ -445,6 +453,7 @@ fn spawn_job_monitor(app: AppHandle, state: &AppState, job_id: String, opts: Mon
     let db = state.db.clone();
     let reserved = state.reserved_paths.clone();
     let monitored = state.monitored_jobs.clone();
+    let shutting_down = state.shutting_down.clone();
     let logs = state.logs.clone();
     let dpath = PathBuf::from(&meta.dest_path);
 
@@ -535,8 +544,15 @@ fn spawn_job_monitor(app: AppHandle, state: &AppState, job_id: String, opts: Mon
                 }
             }
             Some(JobStatus::Paused) => {
-                if let Err(e) = db.update_task_state(&job_id, "paused") {
-                    AppState::push_log_arc(&logs, &format!("ERROR persisting paused state: {e}"));
+                // During graceful app shutdown, leave SQLite `state` intact (e.g. "queued") so
+                // `auto_resume: true` can resume automatically on next launch.
+                if !shutting_down.load(Ordering::SeqCst) {
+                    if let Err(e) = db.update_task_state(&job_id, "paused") {
+                        AppState::push_log_arc(
+                            &logs,
+                            &format!("ERROR persisting paused state: {e}"),
+                        );
+                    }
                 }
             }
             Some(JobStatus::Failed {
@@ -580,10 +596,19 @@ async fn enqueue_internal(
     req: EnqueueRequest,
 ) -> Result<String, String> {
     let settings = state.db.load_settings()?;
-    let (source, raw_name, size) = state
+    let built = state
         .tg
-        .build_chunk_source(req.chat_id, req.message_id)
+        .build_chunk_source_with_hint(
+            req.chat_id,
+            req.message_id,
+            req.existing_peer_hex.as_deref(),
+            req.existing_media_id,
+            req.existing_size,
+        )
         .await?;
+    let source = built.source;
+    let raw_name = built.filename;
+    let size = built.size;
     let base_dir = PathBuf::from(&settings.download_dir);
     std::fs::create_dir_all(&base_dir).map_err(|e| format!("Cannot create download_dir: {e}"))?;
 
@@ -639,6 +664,8 @@ async fn enqueue_internal(
         size_bytes: size,
         chunk_size: task_chunk_size,
         state: initial_state.into(),
+        peer_hex: Some(built.peer_hex),
+        media_id: Some(built.media_id),
     }) {
         AppState::release_path_arc(&state.reserved_paths, &dest);
         return Err(format!("Failed to persist task in SQLite: {e}"));
@@ -699,6 +726,9 @@ pub async fn dl_enqueue(
             existing_id: None,
             existing_dest: None,
             existing_chunk_size: None,
+            existing_peer_hex: None,
+            existing_media_id: None,
+            existing_size: None,
             start_paused: false,
             chat_id,
             message_id,
@@ -735,6 +765,9 @@ pub async fn dl_enqueue_link(
                     existing_id: None,
                     existing_dest: None,
                     existing_chunk_size: None,
+                    existing_peer_hex: None,
+                    existing_media_id: None,
+                    existing_size: None,
                     start_paused: false,
                     chat_id: item.chat_id,
                     message_id: item.message_id,
@@ -753,6 +786,9 @@ pub async fn dl_enqueue_link(
                 existing_id: None,
                 existing_dest: None,
                 existing_chunk_size: None,
+                existing_peer_hex: None,
+                existing_media_id: None,
+                existing_size: None,
                 start_paused: false,
                 chat_id: resolved.chat.id,
                 message_id: msg_id,
@@ -773,19 +809,63 @@ pub async fn dl_restore_pending(
     let settings = state.db.load_settings()?;
     let pending = state.db.list_pending_tasks()?;
     let mut restored = 0usize;
+    let mut reconciled = 0usize;
     let mut failures = Vec::new();
     for t in pending {
         if state.queue.status(&t.id).is_some() {
             continue;
         }
-        let start_paused = !settings.auto_resume || t.state == "paused" || t.state == "failed";
+        let action = classify_restored_task_action(&t.state, settings.auto_resume);
+        if action == RestorePolicyAction::SkipAndCleanup {
+            let _ = state.db.delete_task(&t.id);
+            continue;
+        }
+
+        // Reconcile crash window where `.part` was atomically renamed to `dest_path` just before
+        // SQLite `complete_task_atomically` committed.
+        let dest_path = PathBuf::from(&t.dest_path);
+        if dest_path.exists()
+            && !part_path(&dest_path).exists()
+            && !manifest_path(&dest_path).exists()
+            && std::fs::metadata(&dest_path)
+                .map(|m| m.len() == t.size_bytes)
+                .unwrap_or(false)
+        {
+            let sha = if settings.verify_sha256 {
+                let p = dest_path.clone();
+                tokio::task::spawn_blocking(move || turbo_engine::hash::sha256_file_hex(&p))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            } else {
+                None
+            };
+            let rec = HistoryRecord {
+                id: t.id.clone(),
+                filename: t.filename.clone(),
+                dest_path: t.dest_path.clone(),
+                size_bytes: t.size_bytes,
+                sha256: sha,
+                avg_speed_bps: 0.0,
+                completed_at: now_unix(),
+            };
+            if state.db.complete_task_atomically(&rec).is_ok() {
+                reconciled += 1;
+                continue;
+            }
+        }
+
+        let start_paused = action == RestorePolicyAction::RestorePaused;
         match enqueue_internal(
             &app,
             &state,
             EnqueueRequest {
                 existing_id: Some(t.id.clone()),
-                existing_dest: Some(PathBuf::from(&t.dest_path)),
+                existing_dest: Some(dest_path),
                 existing_chunk_size: Some(t.chunk_size),
+                existing_peer_hex: t.peer_hex.clone(),
+                existing_media_id: t.media_id,
+                existing_size: Some(t.size_bytes),
                 start_paused,
                 chat_id: t.chat_id,
                 message_id: t.message_id,
@@ -798,9 +878,9 @@ pub async fn dl_restore_pending(
             Err(e) => failures.push(format!("{}: {e}", t.filename)),
         }
     }
-    if restored > 0 {
+    if restored > 0 || reconciled > 0 {
         state.push_log(&format!(
-            "INFO: Restored {restored} pending download(s) from SQLite (auto_resume={}).",
+            "INFO: Restored {restored} pending download(s) and reconciled {reconciled} completed file(s) from SQLite (auto_resume={}).",
             settings.auto_resume
         ));
     }

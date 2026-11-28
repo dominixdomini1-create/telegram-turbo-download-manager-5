@@ -32,11 +32,17 @@ impl StdPartFile {
             .create(true)
             .truncate(false)
             .open(path)?;
+        let mut resized = false;
         if fresh {
             file.set_len(0)?;
+            resized = true;
         }
         if file.metadata()?.len() != size {
             file.set_len(size)?;
+            resized = true;
+        }
+        if resized {
+            file.sync_all()?;
         }
         Ok(Self { file })
     }

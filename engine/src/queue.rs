@@ -17,7 +17,7 @@ use serde::Serialize;
 use tokio::sync::{watch, Notify};
 
 use crate::engine::{Engine, EngineConfig, JobSpec, Outcome, Progress, RunState};
-use crate::manifest::{manifest_path, part_path};
+use crate::manifest::{part_path, remove_manifest_files};
 use crate::source::ChunkSource;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -391,7 +391,7 @@ impl DownloadQueue {
                 }
                 JobStatus::Paused | JobStatus::Failed { .. } => {
                     let _ = std::fs::remove_file(part_path(&j.spec.dest));
-                    let _ = std::fs::remove_file(manifest_path(&j.spec.dest));
+                    remove_manifest_files(&j.spec.dest);
                     j.status.send_replace(JobStatus::Cancelled);
                 }
                 JobStatus::Completed { .. } | JobStatus::Cancelled => {}

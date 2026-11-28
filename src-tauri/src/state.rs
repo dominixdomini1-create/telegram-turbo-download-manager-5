@@ -1,15 +1,17 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use turbo_engine::chunk::{is_supported_chunk_size, CHUNK_SIZE_512K};
+use turbo_engine::chunk::{is_supported_chunk_size, ChunkPlan, CHUNK_SIZE_512K};
 use turbo_engine::links::build_download_destination;
-use turbo_engine::manifest::{manifest_path, part_path};
+use turbo_engine::manifest::{manifest_path, part_path, Manifest, ManifestLoad};
 use turbo_engine::queue::{DownloadQueue, JobStatus, QueueConfig};
 use turbo_engine::sanitize::{safe_join, sanitize_filename};
 use turbo_engine::telegram::TelegramSessionManager;
-use turbo_engine::{Engine, EngineConfig, Progress};
+use turbo_engine::{Engine, EngineConfig, Progress, RunState};
 
 use crate::db::{AppDb, AppSettings, HistoryRecord};
 
@@ -171,6 +173,9 @@ pub struct AppState {
     pub reserved_paths: Arc<Mutex<HashSet<String>>>,
     /// Tracks active completion monitors so resumed/restored jobs always have exactly one watcher (V3-HIGH-01 fixed).
     pub monitored_jobs: Arc<Mutex<HashSet<String>>>,
+    /// Set during clean application shutdown so pausing active writers flushes `.part` + `.manifest`
+    /// WITHOUT overwriting persisted SQLite `state = "queued"` to `"paused"`.
+    pub shutting_down: Arc<AtomicBool>,
     pub upload_progress: Arc<Mutex<Option<UploadProgressView>>>,
     pub logs: Arc<Mutex<Vec<String>>>,
     pub log_level: Arc<Mutex<String>>,
@@ -211,10 +216,46 @@ impl AppState {
             meta: Arc::new(Mutex::new(HashMap::new())),
             reserved_paths: Arc::new(Mutex::new(HashSet::new())),
             monitored_jobs: Arc::new(Mutex::new(HashSet::new())),
+            shutting_down: Arc::new(AtomicBool::new(false)),
             upload_progress: Arc::new(Mutex::new(None)),
             logs: Arc::new(Mutex::new(init_logs)),
             log_level: Arc::new(Mutex::new(settings.log_level)),
         })
+    }
+
+    /// Graceful shutdown sequence (V12 Long-Term Resume):
+    /// 1. Mark `shutting_down = true` so `spawn_job_monitor` preserves `state = "queued"` in SQLite.
+    /// 2. Pause all running/queued jobs so `writer_loop` flushes buffered chunks, syncs `.part`,
+    ///    and atomically commits `.manifest` + `.manifest.bak` before exit.
+    /// 3. Wait up to 4 seconds for active writers to finish cleanly.
+    /// 4. Persist and disconnect Telegram session WITHOUT calling `sign_out()`.
+    /// 5. Checkpoint SQLite WAL (`PRAGMA wal_checkpoint(TRUNCATE)`).
+    pub async fn shutdown_gracefully(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let active_ids: Vec<String> = self
+            .queue
+            .list_ids()
+            .into_iter()
+            .filter(|id| {
+                matches!(
+                    self.queue.status(id),
+                    Some(JobStatus::Running | JobStatus::Queued)
+                )
+            })
+            .collect();
+        for id in &active_ids {
+            self.queue.pause(id);
+        }
+        let deadline = Instant::now() + Duration::from_secs(4);
+        for id in &active_ids {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let _ = tokio::time::timeout(remaining, self.queue.wait(id)).await;
+        }
+        self.tg.shutdown_disconnect().await;
+        let _ = self.db.checkpoint_wal();
     }
 
     pub fn set_log_level(&self, level: &str) {
@@ -344,8 +385,14 @@ impl AppState {
 
         for id in self.queue.list_ids() {
             let status = self.queue.status(&id).unwrap_or(JobStatus::Queued);
-            let progress = self.queue.progress(&id);
+            let mut progress = self.queue.progress(&id);
             let worker_grant = self.queue.worker_grant(&id).unwrap_or(0);
+            if progress.is_none() && matches!(status, JobStatus::Paused | JobStatus::Failed { .. })
+            {
+                if let Some(m) = meta.get(&id) {
+                    progress = Self::load_persisted_progress(m);
+                }
+            }
             if matches!(status, JobStatus::Running) {
                 active += 1;
                 if let Some(ref p) = progress {
@@ -409,5 +456,31 @@ impl AppState {
             upload_progress,
             logs: self.logs.lock().unwrap().clone(),
         }
+    }
+
+    /// Reads informational persisted progress from `.manifest` (or `.manifest.bak`) for a restored
+    /// paused/failed task before the user clicks Resume. Actual resume always performs full CRC-32
+    /// verification of `.part` chunks inside `turbo_engine::engine::Engine`.
+    fn load_persisted_progress(meta: &JobMeta) -> Option<Progress> {
+        let dest = PathBuf::from(&meta.dest_path);
+        let mf_path = manifest_path(&dest);
+        let mf = match Manifest::load_recoverable(&mf_path) {
+            Ok(ManifestLoad::Valid(m)) | Ok(ManifestLoad::RecoveredFromBackup(m)) => m,
+            _ => return None,
+        };
+        if mf.file_size != meta.size_bytes || mf.chunk_size == 0 {
+            return None;
+        }
+        let plan = ChunkPlan::new(meta.size_bytes, mf.chunk_size).ok()?;
+        let done_bytes = mf.recorded_bytes(&plan).min(meta.size_bytes);
+        Some(Progress {
+            state: Some(RunState::Paused),
+            total_bytes: meta.size_bytes,
+            done_bytes,
+            chunks_total: plan.count(),
+            chunks_done: mf.done.len().min(plan.count() as usize) as u32,
+            chunk_size: mf.chunk_size,
+            ..Progress::default()
+        })
     }
 }
