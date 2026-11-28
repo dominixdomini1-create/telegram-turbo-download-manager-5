@@ -102,5 +102,5 @@
   New Rust unit tests added for verification on the build host:
   - `engine/src/queue.rs`: `live_update_engine_config_rebalances_per_job_worker_cap_up_and_down`
   - `src-tauri/src/db.rs`: `settings_all_19_fields_persist_across_reopen_and_wal_checkpoint`, `corrupt_settings_json_returns_explicit_error_instead_of_silent_default`
-  - `src-tauri/src/state.rs`: `push_log_filtered_strictly_enforces_configured_log_level`, `validate_persisted_task_path_preserves_paused_downloads_after_dir_change_and_blocks_traversal`, `app_state_initialize_and_apply_runtime_settings_enforce_persisted_values`
+  - `src-tauri/src/state.rs`: `push_log_filtered_strictly_enforces_configured_log_level`, `validate_persisted_task_path_allows_dir_change_and_blocks_traversal`, `app_state_initialize_and_apply_runtime_settings_enforce_persisted_values`
   - `src-tauri/src/commands.rs`: `validate_settings_rejects_unsafe_paths_and_out_of_range_values`

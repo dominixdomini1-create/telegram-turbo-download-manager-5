@@ -561,8 +561,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_persisted_task_path_preserves_paused_downloads_after_dir_change_and_blocks_traversal()
-    {
+    fn validate_persisted_task_path_allows_dir_change_and_blocks_traversal() {
         let base_old = std::env::temp_dir().join(format!("turbo_old_dir_{}", std::process::id()));
         let base_new = std::env::temp_dir().join(format!("turbo_new_dir_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&base_old);
@@ -608,6 +607,7 @@ mod tests {
         assert_eq!(restarted.queue.max_concurrent_limit(), 5);
         assert_eq!(restarted.queue.global_workers_budget(), 18);
         assert_eq!(*restarted.log_level.lock().unwrap(), "warn");
+        drop(restarted);
 
         let _ = std::fs::remove_dir_all(&app_dir);
     }

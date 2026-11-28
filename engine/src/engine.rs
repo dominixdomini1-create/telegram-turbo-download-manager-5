@@ -755,7 +755,11 @@ fn spawn_ticker(ctx: TickerCtx) -> JoinHandle<()> {
                                 ctrl.current()
                             };
                             target_tx.send_if_modified(|t| {
-                                let desired = if *t == 0 { ctrl_cur } else { (*t).min(ctrl_cur) };
+                                let desired = if *t == 0 {
+                                    ctrl_cur
+                                } else {
+                                    (*t).min(ctrl_cur)
+                                };
                                 let ch = *t != desired;
                                 *t = desired;
                                 ch

@@ -1215,7 +1215,7 @@ mod tests {
         assert!(validate_settings(&valid).is_ok());
 
         let traversal = AppSettings {
-            download_dir: "C:\\Downloads\\..\\Windows".into(),
+            download_dir: "C:/Downloads/../Windows".into(),
             ..AppSettings::default()
         };
         assert!(validate_settings(&traversal).is_err());

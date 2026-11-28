@@ -958,7 +958,7 @@ mod budget_tests {
         cfg.progress_interval = Duration::from_millis(15);
 
         let q = DownloadQueue::new(
-            Engine::new(cfg.clone()),
+            Engine::new(cfg),
             QueueConfig {
                 max_concurrent: 3,
                 global_workers: 12,
