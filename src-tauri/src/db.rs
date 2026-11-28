@@ -412,9 +412,10 @@ impl AppDb {
                 let mut stmt = tx
                     .prepare("PRAGMA table_info(tasks)")
                     .map_err(|e| e.to_string())?;
-                stmt.query_map([], |r| r.get::<_, String>(1))
-                    .map_err(|e| e.to_string())?
-                    .collect::<Result<Vec<_>, _>>()
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<Result<Vec<_>, _>>()
                     .map_err(|e| e.to_string())?
             };
             if !cols.iter().any(|c| c == "peer_hex") {
