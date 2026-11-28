@@ -2,11 +2,11 @@ mod commands;
 mod db;
 mod state;
 
-use tauri::Manager;
+use tauri::{Manager, RunEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
@@ -20,14 +20,24 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::auth_status,
+            commands::auth_auto_restore,
+            commands::auth_diagnostics,
             commands::auth_restore,
             commands::auth_request_code,
             commands::auth_verify_code,
             commands::auth_verify_2fa,
             commands::auth_logout,
+            commands::auth_delete_all_data,
             commands::tg_list_chats,
+            commands::tg_resolve_link,
+            commands::tg_get_chat_avatar,
             commands::tg_list_media,
+            commands::tg_export_chat_json,
+            commands::tg_export_members_json,
+            commands::tg_upload_files,
+            commands::tg_forward_messages,
             commands::dl_enqueue,
+            commands::dl_enqueue_link,
             commands::dl_restore_pending,
             commands::dl_pause,
             commands::dl_resume,
@@ -42,6 +52,15 @@ pub fn run() {
             commands::update_settings,
             commands::sys_open_folder,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Telegram Turbo Download Manager");
+        .build(tauri::generate_context!())
+        .expect("error while building Telegram Turbo Download Manager");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            // Safe shutdown: persist session state and disconnect WITHOUT calling Telegram sign_out().
+            if let Some(state) = app_handle.try_state::<state::AppState>() {
+                tauri::async_runtime::block_on(state.tg.shutdown_disconnect());
+            }
+        }
+    });
 }

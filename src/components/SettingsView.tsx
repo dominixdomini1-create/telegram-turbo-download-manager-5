@@ -8,8 +8,10 @@ import {
   Moon,
   RotateCcw,
   Save,
+  ShieldCheck,
   Sliders,
   Sun,
+  Trash2,
   Wrench,
 } from "lucide-react";
 import { useApp } from "../app/ctx";
@@ -21,15 +23,29 @@ import {
 } from "../app/settingsLogic";
 import { tauriApi, type AppSettings, type LogLevel } from "../app/tauriBridge";
 import { ActionButton } from "./ActionButton";
+import { ConfirmDialog } from "./ConfirmDialog";
 
 type SettingsSection = "general" | "downloads" | "performance" | "advanced";
 
 export function SettingsView() {
-  const { settings, applySettings, t, isTauri, notify } = useApp();
+  const {
+    settings,
+    applySettings,
+    sessionDiagnostics,
+    refreshSessionDiagnostics,
+    setAuth,
+    clearTelegramCache,
+    refreshSnapshot,
+    t,
+    isTauri,
+    notify,
+  } = useApp();
   const [section, setSection] = useState<SettingsSection>("performance");
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [saveState, setSaveState] = useState<"idle" | "loading" | "success" | "error">("idle");
   const [backendError, setBackendError] = useState<string | null>(null);
+  const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
+  const [deletingAll, setDeletingAll] = useState(false);
 
   // Sync draft when persisted settings change externally (e.g. header theme/lang switch)
   useEffect(() => {
@@ -131,6 +147,25 @@ export function SettingsView() {
       language: draft.language,
       theme: draft.theme,
     });
+  };
+
+  const handleDeleteAllData = async () => {
+    setDeletingAll(true);
+    try {
+      if (isTauri) {
+        await tauriApi.authDeleteAllData();
+        await refreshSessionDiagnostics();
+        await refreshSnapshot();
+      }
+      clearTelegramCache();
+      setAuth({ step: "disconnected" });
+      notify("info", t.authDeleteAllDone);
+    } catch (e) {
+      notify("error", String(e));
+    } finally {
+      setDeletingAll(false);
+      setConfirmDeleteAll(false);
+    }
   };
 
   const tabs: { key: SettingsSection; label: string; icon: React.ReactNode }[] = [
@@ -437,6 +472,65 @@ export function SettingsView() {
               className="w-4 h-4 accent-sky-600 rounded cursor-pointer"
             />
           </label>
+
+          {/* Auto Directory Organization (<channel>/<YYYY-MM>/<filename>) */}
+          <label className="p-5 flex items-center justify-between gap-4 cursor-pointer">
+            <div>
+              <span className="text-sm font-medium text-slate-900 dark:text-slate-100 block">
+                {t.setOrganizeByChannelLabel}
+              </span>
+              <span className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 block">
+                {t.setOrganizeByChannelDesc}
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={draft.organize_by_channel}
+              onChange={(e) =>
+                setDraft((prev) => ({ ...prev, organize_by_channel: e.target.checked }))
+              }
+              className="w-4 h-4 accent-sky-600 rounded cursor-pointer"
+            />
+          </label>
+
+          {/* Photos & Albums toggles */}
+          <label className="p-5 flex items-center justify-between gap-4 cursor-pointer">
+            <div>
+              <span className="text-sm font-medium text-slate-900 dark:text-slate-100 block">
+                {t.setDownloadPhotosLabel}
+              </span>
+              <span className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 block">
+                {t.setDownloadPhotosDesc}
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={draft.download_photos}
+              onChange={(e) =>
+                setDraft((prev) => ({ ...prev, download_photos: e.target.checked }))
+              }
+              className="w-4 h-4 accent-sky-600 rounded cursor-pointer"
+            />
+          </label>
+
+          <label className="p-5 flex items-center justify-between gap-4 cursor-pointer">
+            <div>
+              <span className="text-sm font-medium text-slate-900 dark:text-slate-100 block">
+                {t.setDownloadAlbumsLabel}
+              </span>
+              <span className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 block">
+                {t.setDownloadAlbumsDesc}
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={draft.download_albums}
+              onChange={(e) =>
+                setDraft((prev) => ({ ...prev, download_albums: e.target.checked }))
+              }
+              className="w-4 h-4 accent-sky-600 rounded cursor-pointer"
+            />
+          </label>
         </div>
       )}
 
@@ -714,50 +808,161 @@ export function SettingsView() {
 
       {/* SECTION: ADVANCED */}
       {section === "advanced" && (
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#131924] divide-y divide-slate-200/70 dark:divide-slate-800/70">
-          <div className="p-5 flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <h2 className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                {t.setLogLevelLabel}
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                {t.setLogLevelDesc}
-              </p>
+        <div className="space-y-5">
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#131924] divide-y divide-slate-200/70 dark:divide-slate-800/70">
+            <div className="p-5 flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <h2 className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                  {t.setLogLevelLabel}
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  {t.setLogLevelDesc}
+                </p>
+              </div>
+              <select
+                value={draft.log_level}
+                onChange={(e) =>
+                  setDraft((prev) => ({ ...prev, log_level: e.target.value as LogLevel }))
+                }
+                className="h-9 px-3 rounded-lg text-xs font-mono bg-slate-50 dark:bg-[#0c1017] border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+              >
+                <option value="error">ERROR</option>
+                <option value="warn">WARN</option>
+                <option value="info">INFO</option>
+                <option value="debug">DEBUG</option>
+              </select>
             </div>
-            <select
-              value={draft.log_level}
-              onChange={(e) =>
-                setDraft((prev) => ({ ...prev, log_level: e.target.value as LogLevel }))
-              }
-              className="h-9 px-3 rounded-lg text-xs font-mono bg-slate-50 dark:bg-[#0c1017] border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
-            >
-              <option value="error">ERROR</option>
-              <option value="warn">WARN</option>
-              <option value="info">INFO</option>
-              <option value="debug">DEBUG</option>
-            </select>
+
+            <label className="p-5 flex items-center justify-between gap-4 cursor-pointer">
+              <div>
+                <span className="text-sm font-medium text-slate-900 dark:text-slate-100 block">
+                  {t.setPerfMonitoringLabel}
+                </span>
+                <span className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 block">
+                  {t.setPerfMonitoringDesc}
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                checked={draft.perf_monitoring}
+                onChange={(e) =>
+                  setDraft((prev) => ({ ...prev, perf_monitoring: e.target.checked }))
+                }
+                className="w-4 h-4 accent-sky-600 rounded cursor-pointer"
+              />
+            </label>
           </div>
 
-          <label className="p-5 flex items-center justify-between gap-4 cursor-pointer">
-            <div>
-              <span className="text-sm font-medium text-slate-900 dark:text-slate-100 block">
-                {t.setPerfMonitoringLabel}
-              </span>
-              <span className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 block">
-                {t.setPerfMonitoringDesc}
-              </span>
+          {/* V12 Persistent Session Vault & Data Storage Card */}
+          <section className="rounded-xl border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#131924] divide-y divide-slate-200/70 dark:divide-slate-800/70">
+            <div className="p-5 space-y-3">
+              <div className="flex items-start gap-2.5">
+                <ShieldCheck className="w-4 h-4 text-emerald-500 mt-0.5 shrink-0" />
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    {t.authVaultStatusTitle}
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    {t.authVaultStatusSubtitle}
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs pt-1">
+                <div className="rounded-lg bg-slate-50 dark:bg-[#0c1017] border border-slate-200/80 dark:border-slate-800 px-3.5 py-2.5">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {t.authVaultStorageDir}
+                  </div>
+                  <div
+                    dir="ltr"
+                    className="mt-1 font-mono text-[11px] text-slate-800 dark:text-slate-200 truncate"
+                    title={sessionDiagnostics?.app_data_dir ?? "%APPDATA%\\com.telegramturbo.downloadmanager"}
+                  >
+                    {sessionDiagnostics?.app_data_dir ?? "%APPDATA%\\com.telegramturbo.downloadmanager"}
+                  </div>
+                </div>
+
+                <div className="rounded-lg bg-slate-50 dark:bg-[#0c1017] border border-slate-200/80 dark:border-slate-800 px-3.5 py-2.5 flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {t.authVaultSchemaVersion}
+                  </span>
+                  <span dir="ltr" className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                    v{sessionDiagnostics?.schema_version ?? 2} (WAL)
+                  </span>
+                </div>
+
+                <div className="rounded-lg bg-slate-50 dark:bg-[#0c1017] border border-slate-200/80 dark:border-slate-800 px-3.5 py-2.5 flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {t.authVaultDpapiMode}
+                  </span>
+                  <span className="font-medium text-emerald-600 dark:text-emerald-400">
+                    {sessionDiagnostics?.vault.vault_status.dpapi_protected ?? true
+                      ? t.authVaultDpapiWindows
+                      : t.authVaultDpapiFallback}
+                  </span>
+                </div>
+
+                <div className="rounded-lg bg-slate-50 dark:bg-[#0c1017] border border-slate-200/80 dark:border-slate-800 px-3.5 py-2.5 flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {t.authVaultEnvelope}
+                  </span>
+                  <span dir="ltr" className="font-mono text-slate-800 dark:text-slate-200">
+                    {sessionDiagnostics?.vault.vault_status.envelope_version
+                      ? `V12 Envelope v${sessionDiagnostics.vault.vault_status.envelope_version}`
+                      : sessionDiagnostics?.vault.vault_status.legacy_v11_format
+                        ? "V11 Legacy"
+                        : "Ready"}
+                  </span>
+                </div>
+              </div>
+
+              {(sessionDiagnostics?.vault.vault_status.backup_exists ||
+                sessionDiagnostics?.vault.vault_status.v11_backup_exists) && (
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-3 gap-y-1">
+                  {sessionDiagnostics.vault.vault_status.backup_exists && (
+                    <span>· {t.authVaultBackupPresent}</span>
+                  )}
+                  {sessionDiagnostics.vault.vault_status.v11_backup_exists && (
+                    <span>· {t.authVaultV11BackupPresent}</span>
+                  )}
+                </div>
+              )}
             </div>
-            <input
-              type="checkbox"
-              checked={draft.perf_monitoring}
-              onChange={(e) =>
-                setDraft((prev) => ({ ...prev, perf_monitoring: e.target.checked }))
-              }
-              className="w-4 h-4 accent-sky-600 rounded cursor-pointer"
-            />
-          </label>
+
+            {/* Explicit Opt-In Delete All User Data */}
+            <div className="p-5 flex flex-wrap items-center justify-between gap-4">
+              <div className="max-w-lg">
+                <h3 className="text-sm font-medium text-rose-700 dark:text-rose-400">
+                  {t.authDeleteAllBtn}
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  {t.authDeleteAllDesc}
+                </p>
+              </div>
+              <ActionButton
+                variant="danger"
+                size="sm"
+                icon={<Trash2 className="w-3.5 h-3.5" />}
+                onClick={() => setConfirmDeleteAll(true)}
+              >
+                {t.authDeleteAllBtn}
+              </ActionButton>
+            </div>
+          </section>
         </div>
       )}
+
+      <ConfirmDialog
+        open={confirmDeleteAll}
+        title={t.authDeleteAllConfirmTitle}
+        body={t.authDeleteAllConfirmBody}
+        confirmLabel={t.authDeleteAllBtn}
+        cancelLabel={t.btnCancelAction}
+        danger
+        busy={deletingAll}
+        onConfirm={handleDeleteAllData}
+        onClose={() => setConfirmDeleteAll(false)}
+      />
     </div>
   );
 }

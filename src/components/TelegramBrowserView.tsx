@@ -2,14 +2,18 @@ import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Archive,
+  Bookmark,
   Check,
   Download,
   FileText,
   Film,
+  Forward,
   Hash,
   Image as ImageIcon,
   Info,
   KeyRound,
+  Layers,
+  Link2,
   Loader2,
   Lock,
   MessageSquare,
@@ -22,6 +26,7 @@ import {
   Search,
   ShieldCheck,
   Users,
+  Wrench,
 } from "lucide-react";
 import { useApp } from "../app/ctx";
 import { fmtBytes, fmtCountdown, fmtDate } from "../app/format";
@@ -29,10 +34,15 @@ import {
   classifyFileType,
   getMediaDownloadState,
   parseFloodWaitError,
+  parseTelegramLinkInput,
   type FileCategory,
 } from "../app/settingsLogic";
-import { tauriApi, type MediaItem } from "../app/tauriBridge";
+import { tauriApi, type ChatSummary, type MediaItem } from "../app/tauriBridge";
 import { ActionButton } from "./ActionButton";
+import { TelegramToolsModal, type ToolsTab } from "./TelegramToolsModal";
+
+type ChatCategory = "all" | "saved" | "channel" | "group" | "user" | "archived";
+type MediaFilter = "all" | "video" | "photo" | "archive" | "audio" | "document";
 
 function useCountdownSeconds(untilMs: number | null): number {
   const [now, setNow] = useState(() => Date.now());
@@ -62,8 +72,26 @@ function fileCategoryIcon(cat: FileCategory) {
   }
 }
 
+function chatFallbackIcon(chat: ChatSummary) {
+  if (chat.kind === "saved") return <Bookmark className="w-3.5 h-3.5" />;
+  if (chat.kind === "channel") return <Hash className="w-3.5 h-3.5" />;
+  if (chat.kind === "group") return <Users className="w-3.5 h-3.5" />;
+  return <MessageSquare className="w-3.5 h-3.5" />;
+}
+
 function TelegramAuthPanel() {
-  const { auth, setAuth, t, isTauri, notify } = useApp();
+  const {
+    auth,
+    setAuth,
+    autoRestoring,
+    authRestoreError,
+    setAuthRestoreError,
+    sessionDiagnostics,
+    refreshSessionDiagnostics,
+    t,
+    isTauri,
+    notify,
+  } = useApp();
   const [apiId, setApiId] = useState("");
   const [apiHash, setApiHash] = useState("");
   const [phone, setPhone] = useState("");
@@ -72,8 +100,18 @@ function TelegramAuthPanel() {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  // Pre-fill saved non-secret API ID from diagnostics vault if present
+  useEffect(() => {
+    const savedId =
+      sessionDiagnostics?.vault.saved_api_id ?? sessionDiagnostics?.account_meta?.api_id;
+    if (savedId && savedId > 0 && !apiId) {
+      setApiId(String(savedId));
+    }
+  }, [sessionDiagnostics, apiId]);
+
   const runAuth = async (action: string, fn: () => Promise<void>) => {
     setError(null);
+    setAuthRestoreError(null);
     if (!isTauri) {
       setError(t.runtimeDisconnectedBanner);
       return;
@@ -81,6 +119,7 @@ function TelegramAuthPanel() {
     setBusyAction(action);
     try {
       await fn();
+      await refreshSessionDiagnostics();
     } catch (e) {
       const msg = String(e);
       setError(msg);
@@ -93,15 +132,23 @@ function TelegramAuthPanel() {
   const handleRestore = () =>
     runAuth("restore", async () => {
       const parsedId = Number(apiId.trim());
-      if (!Number.isInteger(parsedId) || parsedId <= 0 || !apiHash.trim()) {
-        throw new Error(t.authMissingFields);
+      if (Number.isInteger(parsedId) && parsedId > 0 && apiHash.trim()) {
+        const st = await tauriApi.authRestore(parsedId, apiHash.trim());
+        setAuth(st);
+        if (st.step === "ready") {
+          notify("success", t.authSessionRestored);
+        } else {
+          setError(t.authNoSavedSession);
+        }
+        return;
       }
-      const st = await tauriApi.authRestore(parsedId, apiHash.trim());
-      setAuth(st);
-      if (st.step === "ready") {
+      // Try automatic DPAPI vault restore if saved credentials exist
+      const autoRes = await tauriApi.authAutoRestore();
+      setAuth(autoRes.state);
+      if (autoRes.restored && autoRes.state.step === "ready") {
         notify("success", t.authSessionRestored);
       } else {
-        setError(t.authNoSavedSession);
+        setError(autoRes.error || t.authMissingFields);
       }
     });
 
@@ -147,6 +194,23 @@ function TelegramAuthPanel() {
           </p>
         </div>
       </div>
+
+      {autoRestoring && (
+        <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3.5 py-2.5 text-xs text-sky-700 dark:text-sky-300 flex items-center gap-2">
+          <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+          <span>{t.authAutoRestoring}</span>
+        </div>
+      )}
+
+      {authRestoreError && !error && (
+        <div
+          role="alert"
+          className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+          <span className="break-words">{authRestoreError}</span>
+        </div>
+      )}
 
       {auth.step === "disconnected" && (
         <form
@@ -212,7 +276,7 @@ function TelegramAuthPanel() {
               variant="primary"
               size="md"
               visualState={busyAction === "request" ? "loading" : "idle"}
-              disabled={busyAction !== null}
+              disabled={busyAction !== null || autoRestoring}
               icon={<KeyRound className="w-4 h-4" />}
               className="flex-1"
             >
@@ -222,7 +286,7 @@ function TelegramAuthPanel() {
               variant="secondary"
               size="md"
               visualState={busyAction === "restore" ? "loading" : "idle"}
-              disabled={busyAction !== null}
+              disabled={busyAction !== null || autoRestoring}
               onClick={handleRestore}
             >
               {t.btnRestoreSession}
@@ -282,7 +346,8 @@ function TelegramAuthPanel() {
         >
           {auth.hint && (
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              {t.passwordHint}: <span className="font-medium text-slate-700 dark:text-slate-200">{auth.hint}</span>
+              {t.passwordHint}:{" "}
+              <span className="font-medium text-slate-700 dark:text-slate-200">{auth.hint}</span>
             </p>
           )}
           <label className="block space-y-1.5">
@@ -326,6 +391,7 @@ export function TelegramBrowserView() {
   const {
     auth,
     snap,
+    settings,
     t,
     lang,
     chats,
@@ -338,6 +404,9 @@ export function TelegramBrowserView() {
     selectedChatId,
     setSelectedChatId,
     mediaByChat,
+    avatarByChat,
+    loadChatAvatar,
+    upsertResolvedChat,
     loadChats,
     loadChatMedia,
     mediaLoadingChatId,
@@ -348,13 +417,20 @@ export function TelegramBrowserView() {
   } = useApp();
 
   const [chatQuery, setChatQuery] = useState("");
+  const [chatCategory, setChatCategory] = useState<ChatCategory>("all");
+  const [directLink, setDirectLink] = useState("");
+  const [linkBusy, setLinkBusy] = useState<"open" | "download" | null>(null);
   const [mediaQuery, setMediaQuery] = useState("");
-  const [mediaTypeFilter, setMediaTypeFilter] = useState<"all" | "video" | "archive" | "audio" | "document">("all");
+  const [mediaTypeFilter, setMediaTypeFilter] = useState<MediaFilter>("all");
   const [connectingKeys, setConnectingKeys] = useState<Set<string>>(() => new Set());
+  const [selectedMsgIds, setSelectedMsgIds] = useState<Set<number>>(() => new Set());
   const [loadingMore, setLoadingMore] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const [toolsInitialTab, setToolsInitialTab] = useState<ToolsTab>("export_chat");
 
   const dialogFloodSecs = useCountdownSeconds(dialogFloodUntil);
   const mediaFloodSecs = useCountdownSeconds(mediaFloodUntil);
+  const parsedLink = useMemo(() => parseTelegramLinkInput(directLink), [directLink]);
 
   // Initial dialog load ONLY once when authenticated and cache is empty
   useEffect(() => {
@@ -365,13 +441,33 @@ export function TelegramBrowserView() {
 
   const filteredChats = useMemo(() => {
     const q = chatQuery.trim().toLowerCase();
-    if (!q) return chats;
-    return chats.filter(
-      (c) =>
+    return chats.filter((c) => {
+      if (chatCategory === "archived") {
+        if (!c.archived) return false;
+      } else if (chatCategory !== "all") {
+        if (c.archived) return false;
+        if (chatCategory === "saved" && c.kind !== "saved") return false;
+        if (chatCategory === "channel" && c.kind !== "channel") return false;
+        if (chatCategory === "group" && c.kind !== "group") return false;
+        if (chatCategory === "user" && c.kind !== "user" && c.kind !== "bot") return false;
+      }
+      if (!q) return true;
+      return (
         c.title.toLowerCase().includes(q) ||
         (c.username && c.username.toLowerCase().includes(q))
-    );
-  }, [chats, chatQuery]);
+      );
+    });
+  }, [chats, chatQuery, chatCategory]);
+
+  // Lazily fetch avatars for the top visible chats that have a profile photo
+  useEffect(() => {
+    if (auth.step !== "ready") return;
+    filteredChats.slice(0, 12).forEach((c) => {
+      if (c.has_photo && avatarByChat[c.id] === undefined) {
+        loadChatAvatar(c.id);
+      }
+    });
+  }, [auth.step, filteredChats, avatarByChat, loadChatAvatar]);
 
   const selectedChat = useMemo(
     () => chats.find((c) => c.id === selectedChatId) ?? null,
@@ -380,30 +476,88 @@ export function TelegramBrowserView() {
 
   const currentMediaState = selectedChatId != null ? mediaByChat[selectedChatId] : undefined;
   const currentMediaError = selectedChatId != null ? mediaErrorByChat[selectedChatId] : null;
-  const isMediaLoading = selectedChatId != null && mediaLoadingChatId === selectedChatId && !loadingMore;
+  const isMediaLoading =
+    selectedChatId != null && mediaLoadingChatId === selectedChatId && !loadingMore;
+
+  // Group album counts by grouped_id
+  const albumGroups = useMemo(() => {
+    const map = new Map<number, MediaItem[]>();
+    for (const item of currentMediaState?.items ?? []) {
+      if (item.grouped_id != null) {
+        const arr = map.get(item.grouped_id) ?? [];
+        arr.push(item);
+        map.set(item.grouped_id, arr);
+      }
+    }
+    return map;
+  }, [currentMediaState]);
 
   const filteredMedia = useMemo(() => {
     const list = currentMediaState?.items ?? [];
     const q = mediaQuery.trim().toLowerCase();
     return list.filter((item) => {
-      if (q && !item.filename.toLowerCase().includes(q)) return false;
+      const cat = classifyFileType(item.filename, item.mime_type);
+      const isPhoto = item.media_kind === "photo" || cat === "image";
+      if (!settings.download_photos && isPhoto) return false;
+      if (
+        q &&
+        !item.filename.toLowerCase().includes(q) &&
+        !(item.caption && item.caption.toLowerCase().includes(q))
+      ) {
+        return false;
+      }
       if (mediaTypeFilter !== "all") {
-        const cat = classifyFileType(item.filename, item.mime_type);
+        if (mediaTypeFilter === "photo") return isPhoto;
         if (mediaTypeFilter === "document") {
-          return cat === "document" || cat === "other" || cat === "software" || cat === "image";
+          return cat === "document" || cat === "other" || cat === "software";
         }
         return cat === mediaTypeFilter;
       }
       return true;
     });
-  }, [currentMediaState, mediaQuery, mediaTypeFilter]);
+  }, [currentMediaState, mediaQuery, mediaTypeFilter, settings.download_photos]);
 
   const handleSelectChat = (chatId: number) => {
     setSelectedChatId(chatId);
     setMediaQuery("");
     setMediaTypeFilter("all");
+    setSelectedMsgIds(new Set());
     if (!mediaByChat[chatId]?.loadedOnce) {
       loadChatMedia(chatId, false);
+    }
+  };
+
+  const handleOpenLink = async () => {
+    const raw = directLink.trim();
+    if (!raw || linkBusy) return;
+    setLinkBusy("open");
+    try {
+      const res = await tauriApi.resolveLink(raw);
+      upsertResolvedChat(res.chat);
+      setSelectedChatId(res.chat.id);
+      setSelectedMsgIds(new Set());
+      loadChatMedia(res.chat.id, false);
+      notify("success", `${t.linkResolvedOk} (${res.chat.title})`);
+    } catch (e) {
+      notify("error", String(e));
+    } finally {
+      setLinkBusy(null);
+    }
+  };
+
+  const handleDirectDownloadLink = async () => {
+    const raw = directLink.trim();
+    if (!raw || linkBusy) return;
+    setLinkBusy("download");
+    try {
+      const ids = await tauriApi.enqueueLink(raw, settings.download_albums);
+      await refreshSnapshot();
+      notify("success", `${t.linkEnqueuedCount} ${ids.length}`);
+      setDirectLink("");
+    } catch (e) {
+      notify("error", String(e));
+    } finally {
+      setLinkBusy(null);
     }
   };
 
@@ -417,28 +571,8 @@ export function TelegramBrowserView() {
     }
   };
 
-  const handleDownloadClick = async (item: MediaItem) => {
+  const enqueueSingleItem = async (item: MediaItem) => {
     const key = `${item.chat_id}:${item.message_id}`;
-    const state = getMediaDownloadState(snap?.jobs ?? [], item.chat_id, item.message_id, connectingKeys);
-
-    // If paused or failed, resume existing task instead of duplicating
-    if (state.kind === "paused" || state.kind === "failed") {
-      try {
-        await tauriApi.resume(state.jobId);
-        await refreshSnapshot();
-        notify("success", `${t.btnResume}: ${item.filename}`);
-      } catch (e) {
-        notify("error", String(e));
-      }
-      return;
-    }
-
-    // If downloading or queued, jump to Downloads view so user can manage it
-    if (state.kind === "downloading" || state.kind === "queued" || state.kind === "completed") {
-      setActiveTab("downloads");
-      return;
-    }
-
     if (connectingKeys.has(key)) return;
     setConnectingKeys((prev) => {
       const next = new Set(prev);
@@ -458,6 +592,57 @@ export function TelegramBrowserView() {
         return next;
       });
     }
+  };
+
+  const handleDownloadClick = async (item: MediaItem) => {
+    const state = getMediaDownloadState(
+      snap?.jobs ?? [],
+      item.chat_id,
+      item.message_id,
+      connectingKeys
+    );
+
+    if (state.kind === "paused" || state.kind === "failed") {
+      try {
+        await tauriApi.resume(state.jobId);
+        await refreshSnapshot();
+        notify("success", `${t.btnResume}: ${item.filename}`);
+      } catch (e) {
+        notify("error", String(e));
+      }
+      return;
+    }
+
+    if (state.kind === "downloading" || state.kind === "queued" || state.kind === "completed") {
+      setActiveTab("downloads");
+      return;
+    }
+
+    await enqueueSingleItem(item);
+  };
+
+  const handleDownloadAlbum = async (groupId: number) => {
+    const items = albumGroups.get(groupId) ?? [];
+    for (const item of items) {
+      const st = getMediaDownloadState(
+        snap?.jobs ?? [],
+        item.chat_id,
+        item.message_id,
+        connectingKeys
+      );
+      if (st.kind === "idle" || st.kind === "cancelled") {
+        await enqueueSingleItem(item);
+      }
+    }
+  };
+
+  const toggleSelectMessage = (msgId: number) => {
+    setSelectedMsgIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(msgId)) next.delete(msgId);
+      else next.add(msgId);
+      return next;
+    });
   };
 
   if (auth.step !== "ready") {
@@ -493,7 +678,7 @@ export function TelegramBrowserView() {
         </div>
         <div className="flex items-center gap-2">
           {chatsLoadedOnce && (
-            <span className="text-xs text-slate-500 dark:text-slate-400">
+            <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
               {chats.length} · {chatsFromCache ? t.chatsCachedLabel : t.chatsLiveLabel}
             </span>
           )}
@@ -512,6 +697,50 @@ export function TelegramBrowserView() {
           </ActionButton>
         </div>
       </div>
+
+      {/* Direct @username / t.me/... Link Resolver & Direct Download Bar */}
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (parsedLink?.hasMessage) {
+            handleDirectDownloadLink();
+          } else {
+            handleOpenLink();
+          }
+        }}
+        className="rounded-xl border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#131924] p-2.5 flex flex-wrap items-center gap-2"
+      >
+        <div className="relative flex-1 min-w-[240px]">
+          <Link2 className="w-3.5 h-3.5 text-slate-400 absolute top-1/2 -translate-y-1/2 start-3 pointer-events-none" />
+          <input
+            type="text"
+            dir="ltr"
+            value={directLink}
+            onChange={(e) => setDirectLink(e.target.value)}
+            placeholder={t.directLinkPlaceholder}
+            className="w-full h-8 ps-8 pe-3 rounded-lg text-xs font-mono bg-slate-50 dark:bg-[#0c1017] border border-slate-200 dark:border-slate-700/80 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+          />
+        </div>
+        <ActionButton
+          variant="secondary"
+          size="xs"
+          visualState={linkBusy === "open" ? "loading" : "idle"}
+          disabled={!directLink.trim() || linkBusy !== null}
+          onClick={handleOpenLink}
+        >
+          {t.btnOpenLink}
+        </ActionButton>
+        <ActionButton
+          variant="primary"
+          size="xs"
+          visualState={linkBusy === "download" ? "loading" : "idle"}
+          disabled={!parsedLink?.hasMessage || linkBusy !== null}
+          icon={<Download className="w-3.5 h-3.5" />}
+          onClick={handleDirectDownloadLink}
+        >
+          {t.btnDownloadLink}
+        </ActionButton>
+      </form>
 
       {/* FloodWait Banner (never wipes cached chats) */}
       {(dialogFloodSecs > 0 || mediaFloodSecs > 0) && (
@@ -547,10 +776,10 @@ export function TelegramBrowserView() {
       )}
 
       {/* Split 2-pane Browser */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 flex-1 min-h-[520px]">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 flex-1 min-h-[500px]">
         {/* Left Pane: Chats List */}
         <section className="lg:col-span-4 rounded-xl border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#131924] flex flex-col overflow-hidden">
-          <div className="p-3 border-b border-slate-200/80 dark:border-slate-800/80">
+          <div className="p-3 border-b border-slate-200/80 dark:border-slate-800/80 space-y-2">
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute top-1/2 -translate-y-1/2 start-3 pointer-events-none" />
               <input
@@ -560,6 +789,33 @@ export function TelegramBrowserView() {
                 placeholder={t.chatsSearchPlaceholder}
                 className="w-full h-8 ps-8 pe-3 rounded-lg text-xs bg-slate-50 dark:bg-[#0c1017] border border-slate-200 dark:border-slate-700/80 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
               />
+            </div>
+
+            {/* Chat Category Filter Bar */}
+            <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+              {(
+                [
+                  ["all", t.chatCatAll],
+                  ["saved", t.chatCatSaved],
+                  ["channel", t.chatCatChannels],
+                  ["group", t.chatCatGroups],
+                  ["user", t.chatCatUsers],
+                  ["archived", t.chatCatArchived],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setChatCategory(key)}
+                  className={`h-6 px-2 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    chatCategory === key
+                      ? "bg-sky-600 text-white dark:bg-sky-500 dark:text-slate-950"
+                      : "text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
           </div>
 
@@ -586,6 +842,7 @@ export function TelegramBrowserView() {
             ) : (
               filteredChats.map((chat) => {
                 const active = selectedChatId === chat.id;
+                const avatar = avatarByChat[chat.id];
                 return (
                   <button
                     key={chat.id}
@@ -597,27 +854,31 @@ export function TelegramBrowserView() {
                         : "hover:bg-slate-50 dark:hover:bg-slate-800/50 text-slate-800 dark:text-slate-200"
                     }`}
                   >
-                    <span
-                      className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
-                        active
-                          ? "bg-sky-500/20 text-sky-600 dark:text-sky-300"
-                          : "bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400"
-                      }`}
-                    >
-                      {chat.kind === "channel" ? (
-                        <Hash className="w-3.5 h-3.5" />
-                      ) : chat.kind === "group" ? (
-                        <Users className="w-3.5 h-3.5" />
-                      ) : (
-                        <MessageSquare className="w-3.5 h-3.5" />
-                      )}
-                    </span>
+                    {avatar ? (
+                      <img
+                        src={avatar}
+                        alt=""
+                        referrerPolicy="no-referrer"
+                        className="w-8 h-8 rounded-lg object-cover shrink-0 border border-slate-200 dark:border-slate-700"
+                      />
+                    ) : (
+                      <span
+                        className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                          active
+                            ? "bg-sky-500/20 text-sky-600 dark:text-sky-300"
+                            : "bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400"
+                        }`}
+                      >
+                        {chatFallbackIcon(chat)}
+                      </span>
+                    )}
                     <div className="min-w-0 flex-1">
                       <div dir="auto" className="text-xs font-medium truncate">
                         {chat.title}
                       </div>
                       <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                         {chat.username ? `@${chat.username}` : chat.kind}
+                        {chat.archived ? ` · ${t.chatCatArchived}` : ""}
                       </div>
                     </div>
                   </button>
@@ -655,16 +916,42 @@ export function TelegramBrowserView() {
                       {t.mediaSupportedNote}
                     </p>
                   </div>
-                  <ActionButton
-                    variant="ghost"
-                    size="xs"
-                    visualState={isMediaLoading ? "loading" : "idle"}
-                    disabled={mediaFloodSecs > 0}
-                    icon={<RefreshCw className="w-3.5 h-3.5" />}
-                    onClick={() => loadChatMedia(selectedChat.id, false)}
-                  >
-                    {t.mediaRetry}
-                  </ActionButton>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {selectedMsgIds.size > 0 && (
+                      <ActionButton
+                        variant="secondary"
+                        size="xs"
+                        icon={<Forward className="w-3.5 h-3.5" />}
+                        onClick={() => {
+                          setToolsInitialTab("forward");
+                          setToolsOpen(true);
+                        }}
+                      >
+                        {t.btnForwardSelected} ({selectedMsgIds.size})
+                      </ActionButton>
+                    )}
+                    <ActionButton
+                      variant="secondary"
+                      size="xs"
+                      icon={<Wrench className="w-3.5 h-3.5" />}
+                      onClick={() => {
+                        setToolsInitialTab("export_chat");
+                        setToolsOpen(true);
+                      }}
+                    >
+                      {t.btnTelegramTools}
+                    </ActionButton>
+                    <ActionButton
+                      variant="ghost"
+                      size="xs"
+                      visualState={isMediaLoading ? "loading" : "idle"}
+                      disabled={mediaFloodSecs > 0}
+                      icon={<RefreshCw className="w-3.5 h-3.5" />}
+                      onClick={() => loadChatMedia(selectedChat.id, false)}
+                    >
+                      {t.mediaRetry}
+                    </ActionButton>
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -683,6 +970,7 @@ export function TelegramBrowserView() {
                       [
                         ["all", t.mediaFilterAll],
                         ["video", t.mediaFilterVideo],
+                        ["photo", t.mediaFilterPhoto],
                         ["archive", t.mediaFilterArchive],
                         ["audio", t.mediaFilterAudio],
                         ["document", t.mediaFilterDocument],
@@ -705,7 +993,7 @@ export function TelegramBrowserView() {
                 </div>
               </div>
 
-              {/* Media Error Banner (distinguishes FloodWait / error from empty channel!) */}
+              {/* Media Error Banner */}
               {currentMediaError && (
                 <div
                   role="alert"
@@ -777,15 +1065,35 @@ export function TelegramBrowserView() {
                         item.message_id,
                         connectingKeys
                       );
+                      const albumCount =
+                        item.grouped_id != null ? (albumGroups.get(item.grouped_id)?.length ?? 0) : 0;
+                      const isSelected = selectedMsgIds.has(item.message_id);
+
                       return (
                         <div
                           key={`${item.chat_id}:${item.message_id}`}
                           className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-slate-50/80 dark:hover:bg-slate-800/35 transition-colors"
                         >
                           <div className="flex items-center gap-3 min-w-0">
-                            <div className="w-9 h-9 rounded-lg bg-slate-100 dark:bg-slate-800/90 flex items-center justify-center shrink-0">
-                              {fileCategoryIcon(cat)}
-                            </div>
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              onChange={() => toggleSelectMessage(item.message_id)}
+                              aria-label={`Select message ${item.message_id}`}
+                              className="w-3.5 h-3.5 accent-sky-600 rounded cursor-pointer shrink-0"
+                            />
+                            {item.thumbnail_data_url ? (
+                              <img
+                                src={item.thumbnail_data_url}
+                                alt=""
+                                referrerPolicy="no-referrer"
+                                className="w-10 h-10 rounded-lg object-cover shrink-0 border border-slate-200 dark:border-slate-700"
+                              />
+                            ) : (
+                              <div className="w-10 h-10 rounded-lg bg-slate-100 dark:bg-slate-800/90 flex items-center justify-center shrink-0">
+                                {fileCategoryIcon(cat)}
+                              </div>
+                            )}
                             <div className="min-w-0">
                               <div
                                 dir="auto"
@@ -796,14 +1104,33 @@ export function TelegramBrowserView() {
                               <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums mt-0.5 flex flex-wrap items-center gap-x-1.5">
                                 <span>{fmtBytes(item.size)}</span>
                                 <span>·</span>
-                                <span className="truncate max-w-[160px]">{item.mime_type}</span>
+                                <span className="truncate max-w-[140px]">{item.mime_type}</span>
                                 <span>·</span>
                                 <span>{fmtDate(item.date_unix, lang)}</span>
+                                {albumCount > 1 && (
+                                  <>
+                                    <span>·</span>
+                                    <span className="text-sky-600 dark:text-sky-400 inline-flex items-center gap-1">
+                                      <Layers className="w-3 h-3" />
+                                      {t.albumLabel} ({albumCount})
+                                    </span>
+                                  </>
+                                )}
                               </div>
                             </div>
                           </div>
 
-                          <div className="shrink-0">
+                          <div className="shrink-0 flex items-center gap-1.5">
+                            {albumCount > 1 && item.grouped_id != null && (
+                              <ActionButton
+                                variant="ghost"
+                                size="xs"
+                                icon={<Layers className="w-3.5 h-3.5" />}
+                                onClick={() => handleDownloadAlbum(item.grouped_id as number)}
+                              >
+                                {t.btnDownloadAlbum}
+                              </ActionButton>
+                            )}
                             {dlState.kind === "connecting" ? (
                               <ActionButton
                                 variant="primary"
@@ -903,6 +1230,17 @@ export function TelegramBrowserView() {
           )}
         </section>
       </div>
+
+      {/* Clean-Room TDL-Parity Tools Modal */}
+      {selectedChat && (
+        <TelegramToolsModal
+          open={toolsOpen}
+          initialTab={toolsInitialTab}
+          chat={selectedChat}
+          initialForwardIds={Array.from(selectedMsgIds).sort((a, b) => a - b)}
+          onClose={() => setToolsOpen(false)}
+        />
+      )}
     </div>
   );
 }

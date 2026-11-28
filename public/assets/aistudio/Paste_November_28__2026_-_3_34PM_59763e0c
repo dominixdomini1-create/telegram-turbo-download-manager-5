@@ -1,0 +1,1191 @@
+# TELEGRAM TURBO DOWNLOAD MANAGER V12
+# ULTIMATE ENGINEERING, SESSION PERSISTENCE, FEATURE INTEGRATION & RELEASE HARDENING
+
+## ROLE
+
+Act as a Principal Software Architect, Senior Rust Engineer, Telegram MTProto Protocol Engineer, Windows Security Engineer, Tauri Specialist, React/TypeScript Architect, Performance Engineer, Database Engineer, and Senior QA Engineer.
+
+You are responsible for upgrading an existing Windows desktop application:
+
+**Telegram Turbo Download Manager V11**
+
+The current application has already:
+
+- Successfully compiled on Windows x64.
+- Passed its previous Rust formatting and Clippy gates.
+- Passed its existing Rust engine tests.
+- Generated Windows MSI and NSIS installers.
+- Implemented a real Grammers MTProto integration in source.
+- Implemented a native parallel download engine.
+- Implemented SQLite persistence.
+- Implemented Windows DPAPI session encryption.
+- Implemented Arabic RTL and English LTR interfaces.
+- Implemented configurable chunk sizes.
+- Implemented adaptive and fixed worker modes.
+
+Your goal is to produce:
+
+**Telegram Turbo Download Manager V12 — Stable Integration Release**
+
+This must be a substantial engineering improvement, not a cosmetic version update.
+
+The primary priorities are:
+
+1. PERMANENT AND SAFE TELEGRAM SESSION PERSISTENCE ACROSS APPLICATION UPDATES.
+2. Reliable authentication recovery without unnecessary re-login.
+3. Deep backend and frontend engineering audit.
+4. Functional feature parity with the most useful capabilities of TDL and TeleWire.
+5. Preservation and improvement of the existing native Rust download engine.
+6. Reliable Windows installation and upgrading.
+7. Complete GitHub CI validation.
+8. Real, demonstrable application behavior without simulated features.
+
+Do not recreate the project from scratch.
+
+Do not replace the working Rust engine with a new implementation.
+
+Do not sacrifice reliability to add features quickly.
+
+---
+
+# PART 0 — PROTECT THE EXISTING SUCCESSFUL V11
+
+Before making changes:
+
+1. Inspect the complete current V11 repository.
+2. Identify the latest successful Windows CI commit.
+3. Identify the currently installed application identifier.
+4. Identify the existing application data directory.
+5. Inspect all current settings and database migrations.
+6. Inspect all existing session and credential storage paths.
+7. Inspect the latest Windows installer configuration.
+8. Create a complete baseline inventory.
+9. Record current dependency versions and lockfile state.
+10. Identify the exact current Git commit.
+
+Preserve the successful V11 source and installers.
+
+IMPORTANT:
+
+- Work on a separate development branch named `v12-session-hardening-feature-integration`.
+- Never force-push to `main`.
+- Never overwrite the V11 release baseline.
+- Never delete existing user settings or download history.
+- Never remove existing Telegram session files.
+- Never introduce an incompatible database migration without a recovery path.
+- Never change the Tauri application identifier without a verified migration plan.
+
+If the current Google AI Studio workspace is attached directly to `main` and cannot work on a separate branch, do not perform a destructive Force Push. Prepare the changes safely and explain how to switch to the development branch.
+
+---
+
+# PART 1 — CRITICAL PRIORITY: SESSION PERSISTENCE
+
+## This is the most important requirement of V12.
+
+I want the user to log in to Telegram once and remain authenticated across:
+
+- Closing the application normally.
+- Reopening the application.
+- Windows restart.
+- Windows shutdown.
+- Application crashes.
+- Application upgrades.
+- MSI updates.
+- NSIS upgrades.
+- Subsequent V12 maintenance releases.
+
+As long as Telegram has not revoked the session and the same Windows user profile and application data remain available, the application must restore the existing valid session without requiring the user to enter the phone number, login code, or 2FA password again.
+
+An application update must NOT be treated as a reason to sign out.
+
+## 1.1 Full Session Lifecycle Audit
+
+Inspect:
+
+- `engine/src/telegram.rs`
+- `engine/src/vault.rs`
+- `engine/src/auth.rs`
+- `src-tauri/src/telegram.rs` or the actual Telegram implementation path.
+- `src-tauri/src/commands.rs`
+- `src-tauri/src/state.rs`
+- `src-tauri/src/db.rs`
+- `src-tauri/tauri.conf.json`
+- `engine/Cargo.toml`
+- `src-tauri/Cargo.toml`
+- All existing session serialization and restoration functions.
+
+Determine exactly:
+
+1. Where Grammers session bytes are generated.
+2. When session data changes.
+3. When session data is persisted.
+4. How DPAPI encryption is performed.
+5. Where encrypted session files are stored.
+6. How sessions are restored.
+7. Whether application exit invokes sign_out.
+8. Whether Windows installer upgrades change the application data path.
+9. Whether the Tauri application identifier is stable.
+10. Whether api_id and api_hash are persisted.
+11. Whether the current Grammers session serialization format is compatible with future application upgrades.
+12. Whether multiple login attempts can overwrite valid sessions.
+
+Do not assume that a successful login means the session is safely persisted.
+
+Trace the entire lifecycle.
+
+## 1.2 Permanent Application Data Location
+
+Use a stable Windows per-user application-data location resolved through the actual Tauri path APIs.
+
+The storage location must:
+
+- Survive normal application upgrades.
+- Survive MSI upgrades.
+- Survive NSIS upgrades.
+- Remain independent of the executable's installation directory.
+- Remain independent of the application's version number.
+- Never be located inside a temporary directory.
+- Never depend on the current working directory.
+- Never be stored inside `target/`, `dist/`, or the installation folder.
+
+Keep the existing V11 application identity stable.
+
+Do not change the Tauri product identifier or application identifier casually, because this may change application-data paths.
+
+Document the exact Windows storage locations used for:
+
+- Encrypted Telegram sessions.
+- API credentials.
+- SQLite database.
+- Settings.
+- Download task manifests.
+- Download history.
+- Recovery metadata.
+
+## 1.3 Secure DPAPI Session Vault
+
+Preserve and harden Windows DPAPI storage.
+
+Use appropriate Windows `CryptProtectData` and `CryptUnprotectData` APIs.
+
+Requirements:
+
+- Use DPAPI CurrentUser protection for the normal per-user session.
+- Keep protection parameters stable across application versions.
+- Do not derive encryption entropy from the application version.
+- Do not derive encryption entropy from an executable path.
+- Do not change entropy or encryption formats without a compatibility migration.
+- Keep the encrypted session in stable application data storage.
+- Validate decrypted data before passing it to Grammers.
+- Handle DPAPI errors without deleting the previous session.
+- Never log plaintext session bytes.
+- Never log login codes.
+- Never log the 2FA password.
+- Never log the API hash.
+- Never expose authentication tokens through frontend events.
+
+The session storage format should use a versioned envelope containing appropriate metadata:
+
+- Envelope version.
+- Session serialization version.
+- Account identifier where appropriate.
+- Creation timestamp.
+- Last successful restoration timestamp.
+- Encrypted payload.
+
+Use authenticated protection provided by DPAPI.
+
+Do not invent cryptographic algorithms.
+
+## 1.4 Persist API Credentials Properly
+
+The existing audit identified that api_id and api_hash are not currently fully persisted for automatic session restoration.
+
+Fix this.
+
+Requirements:
+
+- Persist api_id in the application database or another appropriate non-secret settings store.
+- Store api_hash securely using DPAPI.
+- Never store api_hash in plaintext SQLite.
+- Never place API credentials in frontend localStorage.
+- Never include secrets in logs.
+- Never transmit secrets through unnecessary frontend events.
+- Restore API credentials securely when the application starts.
+
+The application must not require re-entering valid API credentials after every normal update.
+
+## 1.5 Save Session Changes Safely
+
+Implement the correct persistence lifecycle.
+
+Persist the session after successful authentication and after any session-state change that requires persistence according to the actual Grammers API.
+
+Requirements:
+
+- Use the actual Grammers 0.7 serialization APIs available in the locked dependencies.
+- Do not guess function names.
+- Ensure the final valid authorization key and session data are persisted.
+- Avoid unnecessarily serializing the session continuously.
+- Persist at safe lifecycle checkpoints.
+- Handle storage errors explicitly.
+- Never report the session as saved if persistence failed.
+
+Implement atomic file replacement:
+
+1. Write the new encrypted content to a temporary file.
+2. Flush the file.
+3. Flush/sync where supported.
+4. Verify the written data.
+5. Atomically replace the destination.
+6. Preserve a recoverable previous version until the new session is verified.
+
+Never partially overwrite the only valid session file.
+
+## 1.6 Application Shutdown Behavior
+
+This is critical.
+
+Closing the application must NOT execute Telegram sign_out.
+
+Distinguish between:
+
+**Application shutdown:**
+Disconnect or cleanly release the client while preserving the authenticated session.
+
+**Explicit user logout:**
+Perform Telegram sign_out when appropriate and remove the stored session and related credentials according to the explicit logout policy.
+
+Only a deliberate logout action should invalidate the saved login.
+
+Do not confuse client disconnection with Telegram account logout.
+
+## 1.7 Session Restoration on Startup
+
+Implement the following startup sequence:
+
+1. Resolve the stable application-data directory.
+2. Load the saved non-secret account metadata.
+3. Load the encrypted API hash.
+4. Load the encrypted Grammers session.
+5. Decrypt through DPAPI.
+6. Validate the versioned session envelope.
+7. Restore the actual Grammers session using the compatible API.
+8. Check whether the existing authorization remains valid.
+9. Reconnect the client.
+10. Restore the Telegram account UI state.
+11. Load cached dialogs without unnecessary network requests.
+12. Update the connection status.
+
+When restoration succeeds:
+
+Show:
+
+Arabic: "تم استعادة جلسة Telegram بنجاح."
+
+English: "Telegram session restored successfully."
+
+Do not display the login screen if the existing Telegram session is valid.
+
+## 1.8 Session Migration Across V11 → V12
+
+This is mandatory.
+
+Inspect the exact V11 storage format before implementing migration.
+
+The V12 updater must preserve and migrate existing V11 session data.
+
+Requirements:
+
+- Detect the existing V11 session file.
+- Detect the existing encryption envelope.
+- Detect the previous storage location.
+- Support reading the old format.
+- Decrypt the existing session using the old compatible parameters.
+- Convert to the new versioned format.
+- Write the new file atomically.
+- Verify that the new session restores successfully.
+- Keep the original V11 session as a backup until restoration is verified.
+- Never delete the old session merely because migration started.
+- Never treat an unfamiliar session format as an empty session.
+- Never silently replace a valid session with a newly generated unauthenticated session.
+
+If migration fails:
+
+- Preserve the old session.
+- Show the exact recovery issue.
+- Do not delete account metadata.
+- Do not force logout.
+- Offer a safe retry or explicit recovery path.
+
+## 1.9 Session Compatibility Across Future Updates
+
+Design the storage layer so that future V12.x and V13 updates can read existing sessions.
+
+Requirements:
+
+- Versioned storage envelope.
+- Backward-compatible readers where feasible.
+- Explicit forward migration.
+- Safe backup before migration.
+- Stable cryptographic protection parameters.
+- Stable data paths.
+- Clear incompatibility errors.
+- No silent data loss.
+
+If Grammers session serialization changes in a future major upgrade, create and test a documented migration path before changing dependencies.
+
+Do not assume all serialized session formats are automatically compatible.
+
+## 1.10 Session Persistence Acceptance Tests
+
+Create automated tests covering:
+
+1. Login and successful session persistence.
+2. Restart and restore from the same session.
+3. Closing the client without signing out.
+4. Reopening the client while retaining authorization.
+5. DPAPI protect/unprotect roundtrip on Windows.
+6. Corrupted encrypted session handling.
+7. Missing session handling.
+8. Invalid DPAPI data.
+9. Failed atomic replacement preserving the previous session.
+10. Existing V11 session migration to V12.
+11. Repeated application restart restoration.
+12. Explicit logout correctly deleting the intended session.
+13. A revoked Telegram session requiring reauthentication.
+14. Invalid API credentials producing a clear error.
+15. Application upgrade not changing the session storage path.
+16. Session data never appearing in logs.
+
+Where possible, test the migration using a real V11-format session fixture created under the same Windows test identity.
+
+Never commit real user Telegram credentials or session data into the repository.
+
+Add Windows-only integration tests that actually execute DPAPI on the GitHub Windows runner.
+
+A mock encryption implementation is not sufficient evidence of Windows DPAPI correctness.
+
+---
+
+# PART 2 — TELEGRAM AUTHENTICATION HARDENING
+
+Inspect the entire existing Grammers integration.
+
+Improve:
+
+- Phone authentication.
+- Login code submission.
+- Two-factor authentication.
+- Session restoration.
+- Reconnect behavior.
+- Session revocation.
+- Explicit logout.
+- Invalid authorization handling.
+- FloodWait handling.
+- DC migration.
+
+Ensure login retries do not consume valid tokens or discard partially completed authentication state.
+
+Support secure credential entry.
+
+Do not require users to log in repeatedly when the Telegram authorization remains valid.
+
+Investigate QR authentication as an additional feature, but do not destabilize the existing phone/code/2FA flow.
+
+Keep all authentication secrets outside frontend persistent storage.
+
+---
+
+# PART 3 — ACHIEVE FUNCTIONAL FEATURE PARITY WITH TDL AND TELEWIRE
+
+The forensic V11 audit concluded that the current application is an independent implementation and did not directly incorporate source code from either original project.
+
+V12 must close the most important functional gaps.
+
+Reference projects:
+
+TDL:
+https://github.com/iyear/tdl
+
+TeleWire:
+https://github.com/YaserZarifi/TeleDownloader-Telegram-Download-Manager-
+
+The objective is to combine their useful product capabilities into one unified application.
+
+Do not blindly copy original source code.
+
+TDL is AGPL-3.0. If V12 is to retain its MIT licensing intention, implement TDL-derived capabilities independently using Grammers and the existing architecture, without copying or translating TDL source code.
+
+TeleWire is MIT-licensed, but any reused code must retain applicable copyright and license notices.
+
+Perform a complete license review before redistribution.
+
+## 3.1 TeleWire Feature Coverage
+
+Inspect and implement the most useful missing capabilities:
+
+- Resolve channels by @username.
+- Resolve t.me channel links.
+- Open channels directly without requiring them to exist in the currently loaded dialog list.
+- Display Archived Chats.
+- Display Saved Messages.
+- Separate users, groups, channels, and bots.
+- Retrieve channel avatars where supported.
+- Retrieve inline thumbnails safely.
+- Support photo downloads.
+- Support documents.
+- Support videos.
+- Support audio.
+- Support grouped media and albums.
+- Improve media pagination.
+- Optional automatic directory organization:
+
+  `<channel>/<YYYY-MM>/<filename>`
+
+- Allow users to disable automatic organization.
+- Secure persistence of API credentials.
+- Improve channel and media navigation.
+
+Preserve the current document-download engine.
+
+Do not replace it with a simpler implementation.
+
+## 3.2 TDL Feature Coverage
+
+Implement the valuable missing TDL capabilities independently and cleanly.
+
+Prioritize:
+
+- Direct Telegram link downloads.
+- Message retrieval.
+- Message and media export.
+- Chat export.
+- Member and subscriber export where permitted by Telegram and applicable privacy rules.
+- JSON export.
+- Date and message-ID filters.
+- Media-type filters.
+- Filename and expression-based filtering.
+- File upload.
+- Large-file upload.
+- Album uploads.
+- Forwarding messages.
+- Clone/copy workflows where permitted.
+- Routing selected messages to destinations.
+- Dry-run preview before destructive or bulk actions.
+- Proxy configuration where supported.
+- Command-line interface.
+- Optional HTTP media-serving mode with explicit access control.
+
+Implement features in separate, reviewable modules.
+
+Do not try to implement all features in one enormous refactor.
+
+Prioritize correctness and security.
+
+Where Telegram API restrictions or privacy limitations prevent a feature, document the limitation instead of fabricating support.
+
+---
+
+# PART 4 — PRESERVE AND IMPROVE THE V11 DOWNLOAD ENGINE
+
+Preserve the existing Rust engine as the single authoritative download implementation.
+
+Inspect:
+
+- engine/src/engine.rs
+- engine/src/chunk.rs
+- engine/src/queue.rs
+- engine/src/adaptive.rs
+- engine/src/flood.rs
+- engine/src/dc.rs
+- engine/src/manifest.rs
+- engine/src/partfile.rs
+- engine/src/hash.rs
+- engine/src/source.rs
+- engine/src/telegram.rs
+
+Preserve and regression-test:
+
+- Parallel chunk downloads.
+- Configurable 256 KiB / 512 KiB / 1 MiB chunk sizes.
+- Chunk alignment.
+- Per-chunk CRC-32.
+- Atomic manifest updates.
+- Single-writer file persistence.
+- fsync-before-record behavior.
+- Streaming SHA-256.
+- Adaptive worker adjustment.
+- Fixed worker mode.
+- Global worker budget.
+- Fair sharing between active files.
+- Dynamic worker growth and reduction.
+- Retry with safe backoff.
+- FloodWait behavior.
+- DC migration.
+- FILE_REFERENCE_EXPIRED handling.
+- Pause.
+- Resume.
+- Cancel.
+- Crash recovery.
+- Existing destination protection.
+- Filename sanitization.
+- Path traversal protection.
+
+Never weaken file integrity or manifest compatibility to make a test pass.
+
+Chunk size is immutable for an existing partially downloaded task unless a proven safe manifest migration is explicitly implemented.
+
+Changing global chunk size affects new tasks, not existing tasks.
+
+---
+
+# PART 5 — FLOODWAIT AND TELEGRAM BROWSING RELIABILITY
+
+The previous V11 runtime test exposed:
+
+`RPC error 420: FLOOD_WAIT caused by messages.getDialogs`
+
+Fix the actual cause.
+
+Requirements:
+
+- Keep dialog loading separate from channel media loading.
+- Use a proper dialog cache.
+- Avoid duplicate getDialogs requests.
+- Deduplicate simultaneous refresh requests.
+- Reuse cached peers when opening channels.
+- Preserve cached information when FloodWait occurs.
+- Parse actual retry-after values.
+- Respect the entire Telegram cooldown.
+- Do not create retry storms.
+- Do not bypass Telegram rate limits.
+- Provide a visible countdown.
+- Restore normal browsing after cooldown.
+- Correctly distinguish an empty channel from a failed request.
+
+Test empty channels, channels containing documents, channels containing photos, and paginated media history.
+
+---
+
+# PART 6 — PROFESSIONAL USER INTERFACE
+
+Continue improving the existing V11 interface.
+
+The UI must remain modern, polished, responsive, and fully functional.
+
+Preserve:
+
+- Arabic RTL.
+- English LTR.
+- Dark theme.
+- Light theme.
+- Dashboard.
+- Telegram Chats.
+- Downloads.
+- History.
+- Performance Monitor.
+- Settings.
+- About.
+
+All interactive controls must have visible:
+
+- Hover state.
+- Pressed state.
+- Loading state.
+- Disabled state.
+- Success state.
+- Error state.
+- Keyboard focus.
+
+All actions must be connected to actual backend commands.
+
+Do not create decorative or fake controls.
+
+Provide proper empty, loading, error, and offline states.
+
+---
+
+# PART 7 — WINDOWS APPLICATION UPDATE SYSTEM
+
+Treat application upgrades as a data-preservation operation.
+
+Inspect:
+
+- Tauri application identifier.
+- Product version.
+- MSI upgrade configuration.
+- NSIS configuration.
+- Product GUIDs.
+- Installer upgrade behavior.
+- Application-data location.
+- Database migration.
+- DPAPI vault migration.
+
+Requirements:
+
+1. Keep the application identifier stable.
+2. Keep the per-user application-data directory stable.
+3. Preserve the SQLite database during upgrades.
+4. Preserve download history.
+5. Preserve pending download tasks.
+6. Preserve compatible partial files.
+7. Preserve manifests.
+8. Preserve encrypted Telegram sessions.
+9. Preserve API credentials.
+10. Do not uninstall application data during normal upgrades.
+11. Test upgrades from the existing V11 release to V12.
+12. Test normal V12.x upgrades without requiring reauthentication.
+
+Provide a clean and safe uninstall policy:
+
+- Normal uninstall may remove application binaries.
+- User data and encrypted sessions must not be silently destroyed.
+- Provide a separate explicit option to delete user data.
+- Explain the consequences before deleting sessions.
+
+Do not claim that an upgrade preserves authentication unless tested.
+
+DPAPI CurrentUser sessions are tied to the Windows user context. Explain that moving application data to another Windows user profile or machine may require reauthentication.
+
+Telegram may also revoke a session independently of the application; handle that honestly.
+
+---
+
+# PART 8 — DATABASE MIGRATIONS AND DATA SAFETY
+
+Inspect the current SQLite WAL database.
+
+Requirements:
+
+- Preserve existing V11 schema and data.
+- Add versioned schema migrations.
+- Use transactions for schema changes.
+- Back up the database before major migrations.
+- Preserve settings.
+- Preserve tasks.
+- Preserve download history.
+- Preserve account metadata.
+- Preserve session references.
+- Preserve per-task chunk sizes.
+- Prevent data loss on migration failure.
+
+Test migration from an actual V11 database fixture.
+
+Never delete and recreate the user database as a shortcut.
+
+---
+
+# PART 9 — SECURITY REVIEW
+
+Perform a deep security audit.
+
+Inspect:
+
+- DPAPI.
+- Session files.
+- API credential storage.
+- SQLite.
+- Tauri IPC.
+- Frontend-to-backend communication.
+- File paths.
+- File opening.
+- Downloads.
+- Uploads.
+- HTTP server mode if implemented.
+- Proxy configuration.
+- Logs.
+- Diagnostics.
+- Dependency licenses.
+
+Check:
+
+- No plaintext Telegram session storage on Windows.
+- No plaintext api_hash storage.
+- No login codes in logs.
+- No 2FA passwords in logs.
+- No path traversal.
+- No arbitrary file writes.
+- No unsafe command exposure.
+- No unauthenticated local HTTP server.
+- No credential leakage through frontend events.
+- No secrets embedded in source code.
+- No unsafe deserialization.
+- No dependency downgrade that creates a security issue.
+
+Use cargo deny or an equivalent license/security audit where practical.
+
+Preserve required third-party copyright notices.
+
+Document unresolved security concerns.
+
+---
+
+# PART 10 — DEEP PROJECT REVIEW BEFORE AND AFTER IMPLEMENTATION
+
+This requirement is mandatory.
+
+Before implementation:
+
+Produce an internal audit covering:
+
+- Project architecture.
+- Session lifecycle.
+- Session storage.
+- Installer identity.
+- Application-data paths.
+- Database migrations.
+- Telegram client.
+- Download engine.
+- Frontend/backend synchronization.
+- Feature parity gaps.
+- Dependency compatibility.
+- Security issues.
+- Dead code.
+- Duplicate implementations.
+- Missing tests.
+
+After implementation:
+
+Repeat the entire review.
+
+Compare the findings before and after.
+
+Every significant issue must have:
+
+- Finding ID.
+- Severity.
+- File path.
+- Relevant function or type.
+- Root cause.
+- Required fix.
+- Test proving the fix.
+- Final status.
+
+Do not hide unresolved findings.
+
+---
+
+# PART 11 — TESTING REQUIREMENTS
+
+Do not reduce test assertions.
+
+Do not remove tests.
+
+Do not mark failing tests ignored.
+
+Do not disable Clippy.
+
+Do not suppress warnings just to make CI green.
+
+Do not add arbitrary sleeps to mask timing bugs.
+
+Do not fake successful Telegram requests.
+
+Do not claim that a mock test proves a live Telegram operation.
+
+## 11.1 Rust Tests
+
+Run:
+
+`cargo fmt --all -- --check`
+
+`cargo clippy --workspace --all-targets --locked -- -D warnings`
+
+`cargo check --workspace --locked`
+
+`cargo test --workspace --all-targets --locked -- --nocapture`
+
+Include tests for:
+
+- Session vault.
+- Session migration.
+- Database migration.
+- Manifest compatibility.
+- Chunk size.
+- Adaptive workers.
+- FloodWait.
+- Crash recovery.
+- Pause and resume.
+- Authentication state transitions.
+- Dialog cache.
+- Media pagination.
+
+## 11.2 Windows-Specific Tests
+
+On the actual Windows GitHub runner, test:
+
+- DPAPI encryption and decryption.
+- Session persistence and restoration.
+- Stable application data paths.
+- Atomic file replacement.
+- Installer generation.
+- Upgrade compatibility.
+- Windows file permissions.
+- Application shutdown without Telegram sign_out.
+
+## 11.3 Frontend Tests
+
+Run:
+
+`npm ci`
+
+`npm run build`
+
+Run the existing frontend unit and integration tests.
+
+Test:
+
+- Arabic/English switching.
+- Dark/Light themes.
+- Button feedback.
+- Settings persistence.
+- Loading states.
+- Error states.
+- Dialog browsing.
+- Download controls.
+
+## 11.4 Tauri Build
+
+Run:
+
+`npx tauri build --target x86_64-pc-windows-msvc`
+
+Verify that both expected Windows installer formats are generated where configured:
+
+- MSI.
+- NSIS EXE.
+
+Verify that installers are non-empty.
+
+Generate and verify SHA-256 checksums.
+
+Do not claim installer readiness without actual generated files.
+
+---
+
+# PART 12 — REAL TELEGRAM END-TO-END VALIDATION
+
+Source compilation and MockSource tests are insufficient.
+
+Prepare a documented manual Windows 11 test plan using a dedicated authorized Telegram test account.
+
+Test:
+
+1. Fresh login with phone and code.
+2. 2FA login.
+3. Session persistence.
+4. Close application.
+5. Reopen application.
+6. Session restored without login.
+7. Windows restart.
+8. Reopen application.
+9. Session restored.
+10. Install V12 over V11 using the normal upgrade path.
+11. Session preserved after upgrade.
+12. Existing chats load.
+13. Empty channel displays a proper empty state.
+14. Channel with documents displays documents.
+15. Channel with photos displays supported photos.
+16. Direct t.me link resolution.
+17. Download a real document.
+18. Pause and resume.
+19. Cancel.
+20. Crash-recovery test where safe.
+21. Integrity verification.
+22. Logout and verify that explicit logout removes authorization.
+
+Record:
+
+- Whether login was required.
+- Whether session restoration succeeded.
+- Actual download speed.
+- CPU usage.
+- Memory usage.
+- Retry count.
+- Download integrity.
+- Error conditions.
+
+Never fabricate real Telegram test results.
+
+Never request that the user sends you their login code, API hash, 2FA password, or session file.
+
+The user must enter credentials locally in the application.
+
+---
+
+# PART 13 — GITHUB ACTIONS RELEASE GATE
+
+Audit the existing:
+
+`.github/workflows/windows-x64-release.yml`
+
+Improve it carefully.
+
+Requirements:
+
+- Windows x64 runner.
+- Stable Rust toolchain.
+- MSVC target.
+- Node.js supported LTS version.
+- Reproducible lockfile installation.
+- Rust formatting gate.
+- Clippy with warnings denied.
+- Workspace compilation.
+- Complete Rust tests.
+- Frontend type checking.
+- Frontend tests.
+- Frontend production build.
+- Windows DPAPI integration tests.
+- Tauri MSI build.
+- Tauri NSIS build.
+- Non-empty installer verification.
+- SHA-256 generation.
+- Artifact upload.
+
+Inspect deprecated GitHub Actions runtime warnings and update actions only to verified compatible supported releases.
+
+Do not upgrade unrelated dependencies unnecessarily.
+
+Do not use floating dependency versions where reproducibility is required.
+
+Do not ignore failing test results.
+
+The pipeline must fail when a genuine required check fails.
+
+---
+
+# PART 14 — IMPLEMENTATION STRATEGY
+
+Work in controlled milestones.
+
+Do not attempt a massive unreviewable edit.
+
+## Milestone 1 — Session Preservation Foundation
+
+Priority: CRITICAL.
+
+Complete:
+
+- Full lifecycle audit.
+- Persistent API credentials.
+- DPAPI session persistence.
+- Atomic encrypted storage.
+- V11-to-V12 session migration.
+- Startup restoration.
+- Safe shutdown.
+- Explicit logout.
+- Windows-specific tests.
+
+This milestone must be fully reviewed before feature expansion.
+
+## Milestone 2 — Upgrade and Database Reliability
+
+Complete:
+
+- Stable application identity.
+- Stable application-data location.
+- SQLite migrations.
+- V11 database compatibility.
+- Installer upgrade tests.
+- Download history preservation.
+- Pending task recovery.
+
+## Milestone 3 — TeleWire Functional Parity
+
+Complete:
+
+- Username and t.me resolution.
+- Archived chats.
+- Saved Messages.
+- Photo support.
+- Albums.
+- Thumbnails.
+- Auto-organization.
+- Improved media pagination.
+
+## Milestone 4 — TDL Functional Parity
+
+Implement clean-room functionality:
+
+- Direct message downloads.
+- Message export.
+- JSON exports.
+- Member exports where permitted.
+- File uploads.
+- Large-file uploads.
+- Album uploads.
+- Message forwarding.
+- Routing workflows.
+- Dry-run previews.
+- Filtering.
+- Proxy support.
+- Optional CLI.
+- Optional HTTP media serving with proper access control.
+
+Do not copy AGPL-3.0 TDL source code while retaining an MIT-only project claim.
+
+## Milestone 5 — Complete Regression and Release
+
+Run the complete test matrix.
+
+Fix actual root causes.
+
+Build actual Windows installers.
+
+Verify SHA-256 checksums.
+
+Prepare the V12 release candidate.
+
+---
+
+# PART 15 — CHANGE CONTROL
+
+For every milestone:
+
+1. Show the modified file list.
+2. Show the complete Git diff.
+3. Explain architectural changes.
+4. Explain database changes.
+5. Explain session-storage changes.
+6. Show test results.
+7. Record unresolved findings.
+
+Do not create unrelated files.
+
+Do not modify unrelated modules.
+
+Do not make speculative refactors.
+
+Do not change Grammers versions without a compatibility investigation.
+
+Do not remove the previous session format before migration is proven.
+
+Do not push directly to main.
+
+Do not perform Force Push.
+
+Prepare a reviewable branch and commit history.
+
+---
+
+# PART 16 — FINAL ACCEPTANCE CRITERIA
+
+V12 must NOT be described as release-ready until the following requirements are satisfied.
+
+## Session Acceptance
+
+- Existing V11 authorized session restored by V12.
+- API credentials restored securely.
+- Normal application closing preserves authorization.
+- Windows restart preserves authorization.
+- V11-to-V12 MSI upgrade preserves authorization.
+- Subsequent compatible updates preserve authorization.
+- Explicit logout invalidates and removes the intended session.
+- Corrupt storage never silently destroys the last valid backup.
+- Windows DPAPI tests pass.
+
+## Engineering Acceptance
+
+- Rust formatting passes.
+- Clippy passes without suppressed warnings.
+- Workspace compilation succeeds.
+- All Rust tests pass.
+- Frontend checks pass.
+- Database migrations pass.
+- Windows-specific integration tests pass.
+
+## Application Acceptance
+
+- Real MTProto implementation remains connected.
+- Media browsing works.
+- Empty media states work.
+- FloodWait works safely.
+- Real download source connects to the native engine.
+- Chunk integrity remains correct.
+- Pause and resume work.
+- Crash recovery works.
+- Settings remain persistent.
+
+## Installer Acceptance
+
+- MSI generated.
+- NSIS installer generated.
+- Both installers non-empty.
+- SHA-256 verified.
+- V11 upgrade path tested.
+- V12 fresh install tested.
+
+## Runtime Acceptance
+
+Do not confuse CI success with actual live Telegram verification.
+
+A production-ready claim requires successful live testing with an authorized test account.
+
+---
+
+# FINAL DELIVERABLES
+
+Produce:
+
+1. Telegram Turbo Download Manager V12 Release Candidate source.
+2. Stable persistent Telegram session vault.
+3. V11 session migration support.
+4. Secure API credential persistence.
+5. Database migration system.
+6. Expanded Telegram feature coverage.
+7. TeleWire feature-parity report.
+8. TDL feature-parity report.
+9. Security audit.
+10. Session persistence and recovery report.
+11. Upgrade compatibility report.
+12. Complete test report.
+13. GitHub CI run evidence.
+14. Windows MSI installer.
+15. Windows NSIS EXE installer.
+16. SHA-256 checksums.
+17. Arabic installation and user manual.
+18. English installation and user manual.
+19. Known limitations report.
+
+---
+
+# ABSOLUTE FINAL INSTRUCTIONS
+
+The most important feature is session persistence.
+
+A user must not need to authenticate again merely because:
+
+- The application was closed.
+- Windows restarted.
+- V12 received a compatible update.
+- The MSI or NSIS installer upgraded the existing installation.
+
+Do not delete valid session data during migration.
+
+Do not call Telegram sign_out during normal application shutdown.
+
+Do not store API hashes or session tokens in plaintext.
+
+Do not use version-specific encryption parameters that break future upgrades.
+
+Do not claim that sessions are permanent if Telegram revokes them or the Windows user profile is changed.
+
+Preserve the existing successful V11 download engine.
+
+Combine the most useful functions of TDL and TeleWire through an auditable, license-compliant implementation.
+
+Perform deep reviews before and after changes.
+
+Run the full GitHub Actions workflow.
+
+Fix every genuine build, test, migration, or integration failure.
+
+Never weaken tests to obtain a green result.
+
+Never fabricate a successful test, installer, or live Telegram benchmark.
+
+If a required environment or Telegram credential is unavailable, clearly identify the missing verification instead of pretending it passed.
+
+**THE FINAL OBJECTIVE IS A STABLE, PROFESSIONAL WINDOWS TELEGRAM DOWNLOAD MANAGER THAT REMEMBERS ITS AUTHORIZED TELEGRAM SESSION ACROSS APPLICATION RESTARTS AND COMPATIBLE FUTURE UPDATES, PRESERVES DOWNLOAD DATA, INTEGRATES THE IMPORTANT CAPABILITIES OF TDL AND TELEWIRE, AND PASSES ITS COMPLETE REPRODUCIBLE WINDOWS CI TEST SUITE.**

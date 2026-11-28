@@ -37,6 +37,8 @@ function DesktopShell() {
     setActiveTab,
     auth,
     setAuth,
+    autoRestoring,
+    refreshSessionDiagnostics,
     snap,
     settings,
     t,
@@ -50,6 +52,7 @@ function DesktopShell() {
   } = useApp();
 
   const [confirmLogout, setConfirmLogout] = useState(false);
+  const [wipeCredsOnLogout, setWipeCredsOnLogout] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
 
   const activeJobs = snap?.active_jobs ?? 0;
@@ -74,7 +77,8 @@ function DesktopShell() {
     setLoggingOut(true);
     try {
       if (isTauri) {
-        await tauriApi.authLogout();
+        await tauriApi.authLogout(wipeCredsOnLogout);
+        await refreshSessionDiagnostics();
       }
       clearTelegramCache();
       setAuth({ step: "disconnected" });
@@ -84,6 +88,7 @@ function DesktopShell() {
     } finally {
       setLoggingOut(false);
       setConfirmLogout(false);
+      setWipeCredsOnLogout(false);
     }
   };
 
@@ -214,7 +219,11 @@ function DesktopShell() {
         <header className="h-12 shrink-0 px-6 border-b border-slate-200/80 dark:border-slate-800/80 bg-white/80 dark:bg-[#101620]/80 backdrop-blur-xs flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 text-xs text-slate-500 dark:text-slate-400 min-w-0">
             <span className="font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap">
-              {auth.step === "ready" ? t.authConnected : t.authDisconnected}
+              {autoRestoring
+                ? t.authAutoRestoring
+                : auth.step === "ready"
+                  ? t.authConnected
+                  : t.authDisconnected}
             </span>
             <span>·</span>
             <span className="truncate">
@@ -304,8 +313,21 @@ function DesktopShell() {
         danger
         busy={loggingOut}
         onConfirm={handleSignOut}
-        onClose={() => setConfirmLogout(false)}
-      />
+        onClose={() => {
+          setConfirmLogout(false);
+          setWipeCredsOnLogout(false);
+        }}
+      >
+        <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={wipeCredsOnLogout}
+            onChange={(e) => setWipeCredsOnLogout(e.target.checked)}
+            className="w-3.5 h-3.5 accent-rose-600 rounded cursor-pointer"
+          />
+          <span>{t.authSignOutWipeCreds}</span>
+        </label>
+      </ConfirmDialog>
     </div>
   );
 }

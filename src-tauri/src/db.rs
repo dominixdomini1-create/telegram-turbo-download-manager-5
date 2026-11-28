@@ -1,15 +1,23 @@
-//! Embedded SQLite persistence (WAL mode) storing settings, task states, and completed download history.
-//! - Uses an atomic transaction for recording history + deleting completed tasks (V3-MED-02 fixed).
-//! - Surfaces settings/history/task read errors explicitly instead of silently defaulting (V3-MED-04 fixed).
-//! - V11: Backwards-compatible serde defaults for expanded AppSettings, safe `tasks.chunk_size` column
-//!   migration so resumed tasks always retain their original chunk size, and `clear_history()`.
+//! Embedded SQLite persistence (WAL mode) storing settings, task states, completed download
+//! history, and non-secret Telegram account metadata.
+//!
+//! V12 Hardening:
+//! - Versioned transactional SQLite migrations (`PRAGMA user_version` + `schema_migrations`).
+//! - Automatic pre-migration backup (`turbo.sqlite3.pre-v12.bak`) whenever upgrading an existing
+//!   V10/V11 database so user history, pending tasks, and settings are never lost.
+//! - `account_meta` stores ONLY non-secret account profile fields (`api_id`, `account_id`,
+//!   `first_name`, `username`, `phone`, `session_version`, `last_restored_at`). Secret `api_hash`
+//!   and Telegram auth keys are NEVER stored in SQLite (Win32 DPAPI vaults only).
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use turbo_engine::chunk::CHUNK_SIZE_512K;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 2;
 
 fn default_chunk_size_bytes() -> u64 {
     CHUNK_SIZE_512K
@@ -36,6 +44,15 @@ fn default_log_level() -> String {
     "info".into()
 }
 fn default_perf_monitoring() -> bool {
+    true
+}
+fn default_organize_by_channel() -> bool {
+    false
+}
+fn default_download_photos() -> bool {
+    true
+}
+fn default_download_albums() -> bool {
     true
 }
 
@@ -66,6 +83,12 @@ pub struct AppSettings {
     pub log_level: String,
     #[serde(default = "default_perf_monitoring")]
     pub perf_monitoring: bool,
+    #[serde(default = "default_organize_by_channel")]
+    pub organize_by_channel: bool,
+    #[serde(default = "default_download_photos")]
+    pub download_photos: bool,
+    #[serde(default = "default_download_albums")]
+    pub download_albums: bool,
 }
 
 impl Default for AppSettings {
@@ -97,6 +120,9 @@ impl Default for AppSettings {
             verify_sha256: true,
             log_level: default_log_level(),
             perf_monitoring: default_perf_monitoring(),
+            organize_by_channel: default_organize_by_channel(),
+            download_photos: default_download_photos(),
+            download_albums: default_download_albums(),
         }
     }
 }
@@ -125,8 +151,27 @@ pub struct HistoryRecord {
     pub completed_at: i64,
 }
 
+/// Non-secret account profile metadata stored in SQLite (NEVER stores `api_hash` or session bytes).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountMeta {
+    pub api_id: i32,
+    pub account_id: i64,
+    pub first_name: String,
+    pub username: Option<String>,
+    pub phone: Option<String>,
+    pub session_version: i32,
+    pub last_restored_at: i64,
+}
+
 pub struct AppDb {
     conn: Mutex<Connection>,
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 impl AppDb {
@@ -134,10 +179,56 @@ impl AppDb {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let conn = Connection::open(path).map_err(|e| e.to_string())?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=NORMAL;
+
+        let existed_before = path.exists()
+            && std::fs::metadata(path)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false);
+
+        let mut conn = Connection::open(path).map_err(|e| e.to_string())?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+            .map_err(|e| e.to_string())?;
+
+        let current_version: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(|e| format!("Failed reading SQLite user_version: {e}"))?;
+
+        if current_version > CURRENT_SCHEMA_VERSION {
+            return Err(format!(
+                "Database schema version {current_version} is newer than supported version {CURRENT_SCHEMA_VERSION}"
+            ));
+        }
+
+        // Before migrating an existing V10/V11 database to V12, create a safe backup copy.
+        if existed_before && current_version < CURRENT_SCHEMA_VERSION {
+            let mut bak_os = path.as_os_str().to_os_string();
+            bak_os.push(".pre-v12.bak");
+            let bak_path = PathBuf::from(bak_os);
+            if !bak_path.exists() {
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                let _ = std::fs::copy(path, &bak_path);
+            }
+        }
+
+        Self::run_migrations(&mut conn, current_version)?;
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn run_migrations(conn: &mut Connection, from_version: i32) -> Result<(), String> {
+        // Ensure base V10/V11 tables exist in all cases (fresh DB or upgrading DB).
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed starting migration transaction: {e}"))?;
+
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                 version INTEGER PRIMARY KEY,
+                 applied_at INTEGER NOT NULL,
+                 description TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS settings (
                  id INTEGER PRIMARY KEY CHECK (id = 1),
                  json TEXT NOT NULL
@@ -162,31 +253,71 @@ impl AppDb {
                  completed_at INTEGER NOT NULL
              );",
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("Base schema creation failed: {e}"))?;
 
-        // Backwards-compatible migration for existing V10 databases without `tasks.chunk_size`.
-        let has_chunk_size = {
-            let mut stmt = conn
-                .prepare("PRAGMA table_info(tasks)")
-                .map_err(|e| e.to_string())?;
-            let cols = stmt
-                .query_map([], |r| r.get::<_, String>(1))
-                .map_err(|e| e.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
-            cols.iter().any(|c| c == "chunk_size")
-        };
-        if !has_chunk_size {
-            conn.execute(
-                "ALTER TABLE tasks ADD COLUMN chunk_size INTEGER NOT NULL DEFAULT 524288",
-                [],
+        // Migration v1: Ensure `tasks.chunk_size` exists (for V10 -> V11/V12 upgrades).
+        if from_version < 1 {
+            let has_chunk_size = {
+                let mut stmt = tx
+                    .prepare("PRAGMA table_info(tasks)")
+                    .map_err(|e| e.to_string())?;
+                let cols = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+                cols.iter().any(|c| c == "chunk_size")
+            };
+            if !has_chunk_size {
+                tx.execute(
+                    "ALTER TABLE tasks ADD COLUMN chunk_size INTEGER NOT NULL DEFAULT 524288",
+                    [],
+                )
+                .map_err(|e| format!("Failed migrating tasks.chunk_size column: {e}"))?;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at, description)
+                 VALUES (1, ?1, 'V11 tasks.chunk_size & settings compatibility')",
+                params![now_unix()],
             )
-            .map_err(|e| format!("Failed migrating tasks.chunk_size column: {e}"))?;
+            .map_err(|e| format!("Failed recording migration v1: {e}"))?;
         }
 
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+        // Migration v2 (V12): Non-secret `account_meta` table for session diagnostics & continuity.
+        if from_version < 2 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS account_meta (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     api_id INTEGER NOT NULL,
+                     account_id INTEGER NOT NULL,
+                     first_name TEXT NOT NULL,
+                     username TEXT,
+                     phone TEXT,
+                     session_version INTEGER NOT NULL DEFAULT 1,
+                     last_restored_at INTEGER NOT NULL
+                 );",
+            )
+            .map_err(|e| format!("Failed creating V12 account_meta table: {e}"))?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at, description)
+                 VALUES (2, ?1, 'V12 account_meta & transactional migration ledger')",
+                params![now_unix()],
+            )
+            .map_err(|e| format!("Failed recording migration v2: {e}"))?;
+        }
+
+        tx.execute_batch(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION};"))
+            .map_err(|e| format!("Failed setting PRAGMA user_version: {e}"))?;
+
+        tx.commit()
+            .map_err(|e| format!("Failed committing SQLite migration transaction: {e}"))?;
+        Ok(())
+    }
+
+    pub fn schema_version(&self) -> Result<i32, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(|e| format!("Failed reading schema version: {e}"))
     }
 
     /// Returns `Ok(Default)` ONLY when no settings row exists yet; surfaces DB or JSON errors explicitly (V3-MED-04).
@@ -211,6 +342,84 @@ impl AppDb {
             params![json],
         )
         .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn save_account_meta(&self, meta: &AccountMeta) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO account_meta
+             (id, api_id, account_id, first_name, username, phone, session_version, last_restored_at)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               api_id = excluded.api_id,
+               account_id = excluded.account_id,
+               first_name = excluded.first_name,
+               username = excluded.username,
+               phone = excluded.phone,
+               session_version = excluded.session_version,
+               last_restored_at = excluded.last_restored_at",
+            params![
+                meta.api_id,
+                meta.account_id,
+                meta.first_name,
+                meta.username,
+                meta.phone,
+                meta.session_version,
+                meta.last_restored_at
+            ],
+        )
+        .map_err(|e| format!("Failed saving account metadata: {e}"))?;
+        Ok(())
+    }
+
+    pub fn load_account_meta(&self) -> Result<Option<AccountMeta>, String> {
+        let conn = self.conn.lock().unwrap();
+        match conn.query_row(
+            "SELECT api_id, account_id, first_name, username, phone, session_version, last_restored_at
+             FROM account_meta WHERE id = 1",
+            [],
+            |r| {
+                Ok(AccountMeta {
+                    api_id: r.get(0)?,
+                    account_id: r.get(1)?,
+                    first_name: r.get(2)?,
+                    username: r.get(3)?,
+                    phone: r.get(4)?,
+                    session_version: r.get(5)?,
+                    last_restored_at: r.get(6)?,
+                })
+            },
+        ) {
+            Ok(m) => Ok(Some(m)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(format!("Failed loading account metadata: {e}")),
+        }
+    }
+
+    pub fn clear_account_meta(&self) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM account_meta", [])
+            .map_err(|e| format!("Failed clearing account metadata: {e}"))?;
+        Ok(())
+    }
+
+    /// Explicit opt-in nuclear reset of user data tables (NEVER called on normal shutdown or upgrades).
+    pub fn clear_all_user_data(&self) -> Result<(), String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed starting reset transaction: {e}"))?;
+        tx.execute("DELETE FROM tasks", [])
+            .map_err(|e| format!("Failed clearing tasks: {e}"))?;
+        tx.execute("DELETE FROM history", [])
+            .map_err(|e| format!("Failed clearing history: {e}"))?;
+        tx.execute("DELETE FROM account_meta", [])
+            .map_err(|e| format!("Failed clearing account_meta: {e}"))?;
+        tx.execute("DELETE FROM settings", [])
+            .map_err(|e| format!("Failed clearing settings: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Failed committing reset transaction: {e}"))?;
         Ok(())
     }
 
@@ -338,5 +547,101 @@ impl AppDb {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM history", [])
             .map_err(|e| format!("Failed clearing history: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_v10_and_v11_sqlite_databases_preserving_settings_tasks_and_history() {
+        let tmp =
+            std::env::temp_dir().join(format!("turbo_v12_db_mig_{}.sqlite3", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let bak = PathBuf::from(format!("{}.pre-v12.bak", tmp.display()));
+        let _ = std::fs::remove_file(&bak);
+
+        // Create authentic V10/V11 fixture (user_version = 0, old settings JSON without V12 fields).
+        {
+            let conn = Connection::open(&tmp).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL);
+                 CREATE TABLE tasks (
+                     id TEXT PRIMARY KEY,
+                     chat_id INTEGER NOT NULL,
+                     message_id INTEGER NOT NULL,
+                     filename TEXT NOT NULL,
+                     dest_path TEXT NOT NULL,
+                     size_bytes INTEGER NOT NULL,
+                     state TEXT NOT NULL
+                 );
+                 CREATE TABLE history (
+                     id TEXT PRIMARY KEY,
+                     filename TEXT NOT NULL,
+                     dest_path TEXT NOT NULL,
+                     size_bytes INTEGER NOT NULL,
+                     sha256 TEXT,
+                     avg_speed_bps REAL NOT NULL,
+                     completed_at INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO settings (id, json) VALUES (1, ?1)",
+                params![r#"{"download_dir":"C:\\Downloads","max_concurrent":4,"global_workers":12,"language":"ar","theme":"dark","notifications":true,"verify_sha256":true}"#],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tasks (id, chat_id, message_id, filename, dest_path, size_bytes, state)
+                 VALUES ('t1', 100, 5, 'archive.zip', 'C:\\Downloads\\archive.zip', 1048576, 'paused')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO history (id, filename, dest_path, size_bytes, sha256, avg_speed_bps, completed_at)
+                 VALUES ('h1', 'movie.mkv', 'C:\\Downloads\\movie.mkv', 2097152, 'abcd', 5000000.0, 1700000000)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Open with V12 AppDb -> triggers automatic backup + transactional migration.
+        let db = AppDb::open(&tmp).unwrap();
+        assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(bak.exists(), "Pre-migration backup must be created");
+
+        let settings = db.load_settings().unwrap();
+        assert_eq!(settings.download_dir, "C:\\Downloads");
+        assert_eq!(settings.max_concurrent, 4);
+        assert!(!settings.organize_by_channel);
+        assert!(settings.download_photos);
+        assert!(settings.download_albums);
+
+        let tasks = db.list_pending_tasks().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].chunk_size, CHUNK_SIZE_512K);
+
+        let history = db.list_history(10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].filename, "movie.mkv");
+
+        // Save and read non-secret account metadata.
+        db.save_account_meta(&AccountMeta {
+            api_id: 12345,
+            account_id: 999,
+            first_name: "Test".into(),
+            username: Some("tester".into()),
+            phone: None,
+            session_version: 1,
+            last_restored_at: 1700000100,
+        })
+        .unwrap();
+        let meta = db.load_account_meta().unwrap().unwrap();
+        assert_eq!(meta.api_id, 12345);
+        assert_eq!(meta.account_id, 999);
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&bak);
     }
 }

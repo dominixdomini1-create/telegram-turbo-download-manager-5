@@ -2,17 +2,75 @@ use std::path::{Component, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tauri::State;
+use serde::Serialize;
+use tauri::{AppHandle, State};
+use tauri_plugin_notification::NotificationExt;
 use turbo_engine::chunk::is_supported_chunk_size;
+use turbo_engine::export::{
+    ExportChatResult, ExportFilter, ExportMembersResult, ForwardResult, UploadResult,
+};
 use turbo_engine::queue::{JobStatus, QueueConfig};
-use turbo_engine::telegram::{ChatsResponse, LiveAuthState, MediaPage};
+use turbo_engine::sanitize::sanitize_filename;
+use turbo_engine::telegram::{
+    AutoRestoreResult, ChatsResponse, LiveAuthState, MediaPage, ResolvedLinkResult,
+    SavedSessionDiagnostics,
+};
 use turbo_engine::JobSpec;
 use uuid::Uuid;
 
-use crate::db::{AppSettings, HistoryRecord, PersistedTask};
+use crate::db::{AccountMeta, AppSettings, HistoryRecord, PersistedTask};
 use crate::state::{
     build_engine_config, validate_restored_path, AppState, EngineSnapshot, JobMeta,
+    UploadProgressView,
 };
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FullSessionDiagnostics {
+    pub app_data_dir: String,
+    pub schema_version: i32,
+    pub account_meta: Option<AccountMeta>,
+    pub vault: SavedSessionDiagnostics,
+}
+
+#[derive(Clone, Copy)]
+struct MonitorOpts {
+    verify_sha: bool,
+    notifications: bool,
+}
+
+struct EnqueueRequest {
+    existing_id: Option<String>,
+    existing_dest: Option<PathBuf>,
+    existing_chunk_size: Option<u64>,
+    start_paused: bool,
+    chat_id: i64,
+    message_id: i32,
+    date_unix: Option<i64>,
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn persist_account_meta_if_ready(state: &AppState, auth: &LiveAuthState, api_id: Option<i32>) {
+    if let LiveAuthState::Ready { account } = auth {
+        let resolved_api_id = api_id
+            .or_else(|| state.tg.diagnostics().saved_api_id)
+            .unwrap_or(0);
+        let _ = state.db.save_account_meta(&AccountMeta {
+            api_id: resolved_api_id,
+            account_id: account.id,
+            first_name: account.first_name.clone(),
+            username: account.username.clone(),
+            phone: account.phone.clone(),
+            session_version: 1,
+            last_restored_at: now_unix(),
+        });
+    }
+}
 
 #[tauri::command]
 pub async fn auth_status(state: State<'_, AppState>) -> Result<LiveAuthState, String> {
@@ -20,6 +78,36 @@ pub async fn auth_status(state: State<'_, AppState>) -> Result<LiveAuthState, St
         state.push_log(&format!("WARN: {warn}"));
     }
     Ok(state.tg.status().await)
+}
+
+/// V12 Automatic Startup Session Restoration:
+/// Automatically restores the saved DPAPI-encrypted Telegram session and API credentials
+/// without requiring re-login on app restart or in-place upgrade.
+#[tauri::command]
+pub async fn auth_auto_restore(state: State<'_, AppState>) -> Result<AutoRestoreResult, String> {
+    state.push_log("INFO: Checking saved DPAPI Telegram session for automatic restore...");
+    let res = state.tg.auto_restore().await;
+    if res.restored {
+        persist_account_meta_if_ready(&state, &res.state, res.saved_api_id);
+        state.push_log("INFO: Telegram session restored successfully.");
+    }
+    if let Some(ref w) = res.warning {
+        state.push_log(&format!("WARN: {w}"));
+    }
+    if let Some(ref e) = res.error {
+        state.push_log(&format!("WARN: Auto-restore notice: {e}"));
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub fn auth_diagnostics(state: State<'_, AppState>) -> Result<FullSessionDiagnostics, String> {
+    Ok(FullSessionDiagnostics {
+        app_data_dir: state.app_data_dir.to_string_lossy().to_string(),
+        schema_version: state.db.schema_version().unwrap_or(0),
+        account_meta: state.db.load_account_meta().unwrap_or(None),
+        vault: state.tg.diagnostics(),
+    })
 }
 
 #[tauri::command]
@@ -30,6 +118,7 @@ pub async fn auth_restore(
 ) -> Result<LiveAuthState, String> {
     state.push_log("INFO: Connecting to Telegram MTProto and restoring DPAPI session...");
     let st = state.tg.connect_and_restore(api_id, api_hash).await?;
+    persist_account_meta_if_ready(&state, &st, Some(api_id));
     if let Some(warn) = state.tg.take_warning().await {
         state.push_log(&format!("WARN: {warn}"));
     }
@@ -44,7 +133,9 @@ pub async fn auth_request_code(
     phone: String,
 ) -> Result<LiveAuthState, String> {
     state.push_log("INFO: Requesting Telegram login code...");
-    state.tg.request_login_code(api_id, api_hash, phone).await
+    let st = state.tg.request_login_code(api_id, api_hash, phone).await?;
+    persist_account_meta_if_ready(&state, &st, Some(api_id));
+    Ok(st)
 }
 
 #[tauri::command]
@@ -53,7 +144,9 @@ pub async fn auth_verify_code(
     code: String,
 ) -> Result<LiveAuthState, String> {
     state.push_log("INFO: Verifying login code...");
-    state.tg.sign_in_code(&code).await
+    let st = state.tg.sign_in_code(&code).await?;
+    persist_account_meta_if_ready(&state, &st, None);
+    Ok(st)
 }
 
 #[tauri::command]
@@ -62,13 +155,49 @@ pub async fn auth_verify_2fa(
     password: String,
 ) -> Result<LiveAuthState, String> {
     state.push_log("INFO: Verifying 2FA SRP password...");
-    state.tg.verify_2fa_password(&password).await
+    let st = state.tg.verify_2fa_password(&password).await?;
+    persist_account_meta_if_ready(&state, &st, None);
+    Ok(st)
 }
 
 #[tauri::command]
-pub async fn auth_logout(state: State<'_, AppState>) -> Result<(), String> {
-    state.push_log("INFO: Signing out and wiping DPAPI session vault.");
-    state.tg.logout().await
+pub async fn auth_logout(
+    state: State<'_, AppState>,
+    wipe_credentials: Option<bool>,
+) -> Result<(), String> {
+    let wipe = wipe_credentials.unwrap_or(false);
+    state.push_log(&format!(
+        "INFO: Explicit user logout (wipe_credentials={wipe})."
+    ));
+    let res = state.tg.logout_with_options(wipe).await;
+    let _ = state.db.clear_account_meta();
+    res
+}
+
+/// Explicit opt-in "Delete All User Data" action (requires explicit UI confirmation).
+/// Signs out, deletes DPAPI session & credential vaults, cancels pending jobs, and wipes SQLite tables.
+#[tauri::command]
+pub async fn auth_delete_all_data(state: State<'_, AppState>) -> Result<(), String> {
+    state.push_log("WARN: Explicit 'Delete All User Data' confirmed by user.");
+    let ids = state.queue.list_ids();
+    for id in &ids {
+        state.queue.cancel(id);
+    }
+    for id in &ids {
+        let _ = state.queue.wait(id).await;
+        let _ = state.queue.remove(id);
+    }
+    state.meta.lock().unwrap().clear();
+    state.reserved_paths.lock().unwrap().clear();
+
+    let logout_res = state.tg.logout_with_options(true).await;
+    let db_res = state.db.clear_all_user_data();
+
+    match (logout_res, db_res) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e1), Err(e2)) => Err(format!("{e1}; {e2}")),
+        (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
+    }
 }
 
 #[tauri::command]
@@ -80,7 +209,7 @@ pub async fn tg_list_chats(
     let force = force_refresh.unwrap_or(false);
     let res = state
         .tg
-        .list_chats(limit.unwrap_or(100).min(200), force)
+        .list_chats(limit.unwrap_or(150).min(250), force)
         .await;
     match &res {
         Ok(r) => {
@@ -97,6 +226,29 @@ pub async fn tg_list_chats(
         Err(e) => state.push_log(&format!("WARN: tg_list_chats failed: {e}")),
     }
     res
+}
+
+#[tauri::command]
+pub async fn tg_resolve_link(
+    state: State<'_, AppState>,
+    link_or_username: String,
+) -> Result<ResolvedLinkResult, String> {
+    state.push_log(&format!(
+        "INFO: Resolving Telegram target '{link_or_username}'..."
+    ));
+    let res = state.tg.resolve_link_or_username(&link_or_username).await;
+    if let Err(ref e) = res {
+        state.push_log(&format!("WARN: tg_resolve_link failed: {e}"));
+    }
+    res
+}
+
+#[tauri::command]
+pub async fn tg_get_chat_avatar(
+    state: State<'_, AppState>,
+    chat_id: i64,
+) -> Result<Option<String>, String> {
+    state.tg.get_chat_avatar(chat_id).await
 }
 
 #[tauri::command]
@@ -122,10 +274,159 @@ pub async fn tg_list_media(
     res
 }
 
-/// Centralized, idempotent completion monitor.
-/// Subscribes to the job's `watch::Receiver<JobStatus>` synchronously BEFORE spawning
-/// so removing the map entry later cannot race the monitor (V4-HIGH-04 fixed).
-fn spawn_job_monitor(state: &AppState, job_id: String, verify_sha: bool) {
+#[tauri::command]
+pub async fn tg_export_chat_json(
+    state: State<'_, AppState>,
+    chat_id: i64,
+    filter: ExportFilter,
+    output_path: Option<String>,
+) -> Result<ExportChatResult, String> {
+    let target_path = if filter.dry_run {
+        None
+    } else if let Some(raw) = output_path.filter(|s| !s.trim().is_empty()) {
+        let p = PathBuf::from(raw.trim());
+        if p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err("Export path cannot contain parent traversal components".into());
+        }
+        Some(p)
+    } else {
+        let settings = state.db.load_settings()?;
+        let base = PathBuf::from(&settings.download_dir);
+        let safe_name =
+            sanitize_filename(&format!("telegram_export_{chat_id}_{}.json", now_unix()));
+        Some(base.join(safe_name))
+    };
+
+    let res = state
+        .tg
+        .export_chat_json(chat_id, filter, target_path.as_deref())
+        .await?;
+    state.push_log(&format!(
+        "INFO: Chat JSON export (chat={chat_id}, dry_run={}, matched={}/{}).",
+        res.dry_run, res.matched_messages, res.scanned_messages
+    ));
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn tg_export_members_json(
+    state: State<'_, AppState>,
+    chat_id: i64,
+    limit: Option<usize>,
+    dry_run: Option<bool>,
+    output_path: Option<String>,
+) -> Result<ExportMembersResult, String> {
+    let is_dry = dry_run.unwrap_or(false);
+    let target_path = if is_dry {
+        None
+    } else if let Some(raw) = output_path.filter(|s| !s.trim().is_empty()) {
+        let p = PathBuf::from(raw.trim());
+        if p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err("Export path cannot contain parent traversal components".into());
+        }
+        Some(p)
+    } else {
+        let settings = state.db.load_settings()?;
+        let base = PathBuf::from(&settings.download_dir);
+        let safe_name =
+            sanitize_filename(&format!("telegram_members_{chat_id}_{}.json", now_unix()));
+        Some(base.join(safe_name))
+    };
+
+    let res = state
+        .tg
+        .export_members_json(
+            chat_id,
+            limit.unwrap_or(500),
+            is_dry,
+            target_path.as_deref(),
+        )
+        .await?;
+    state.push_log(&format!(
+        "INFO: Member export (chat={chat_id}, dry_run={}, total={}).",
+        res.dry_run, res.total_members
+    ));
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn tg_upload_files(
+    state: State<'_, AppState>,
+    chat_id: i64,
+    file_paths: Vec<String>,
+    caption: Option<String>,
+    as_album: Option<bool>,
+) -> Result<UploadResult, String> {
+    let paths: Vec<PathBuf> = file_paths
+        .into_iter()
+        .map(|s| PathBuf::from(s.trim()))
+        .collect();
+    for p in &paths {
+        if p.as_os_str().is_empty() || p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err("Invalid upload file path".into());
+        }
+    }
+
+    let progress_slot = state.upload_progress.clone();
+    let res = state
+        .tg
+        .upload_files(
+            chat_id,
+            &paths,
+            caption.as_deref().unwrap_or(""),
+            as_album.unwrap_or(false),
+            move |done, total, idx, count, name| {
+                *progress_slot.lock().unwrap() = Some(UploadProgressView {
+                    active: done < total,
+                    done_bytes: done,
+                    total_bytes: total,
+                    file_index: idx,
+                    total_files: count,
+                    current_file: name.to_string(),
+                });
+            },
+        )
+        .await;
+    *state.upload_progress.lock().unwrap() = None;
+
+    match &res {
+        Ok(up) => state.push_log(&format!(
+            "INFO: Uploaded {} file(s) ({} bytes, album={}) to chat {chat_id}.",
+            up.uploaded_files, up.total_bytes, up.as_album
+        )),
+        Err(e) => state.push_log(&format!("WARN: Upload failed: {e}")),
+    }
+    res
+}
+
+#[tauri::command]
+pub async fn tg_forward_messages(
+    state: State<'_, AppState>,
+    source_chat_id: i64,
+    destination_chat_id: i64,
+    message_ids: Vec<i32>,
+    drop_author: Option<bool>,
+    dry_run: Option<bool>,
+) -> Result<ForwardResult, String> {
+    let res = state
+        .tg
+        .forward_messages(
+            source_chat_id,
+            destination_chat_id,
+            &message_ids,
+            drop_author.unwrap_or(false),
+            dry_run.unwrap_or(false),
+        )
+        .await?;
+    state.push_log(&format!(
+        "INFO: {} (dry_run={}).",
+        res.preview_summary, res.dry_run
+    ));
+    Ok(res)
+}
+
+/// Centralized, idempotent completion monitor with wired OS desktop notifications.
+fn spawn_job_monitor(app: AppHandle, state: &AppState, job_id: String, opts: MonitorOpts) {
     {
         let mut active = state.monitored_jobs.lock().unwrap();
         if !active.insert(job_id.clone()) {
@@ -160,7 +461,7 @@ fn spawn_job_monitor(state: &AppState, job_id: String, verify_sha: bool) {
                 avg_bps,
                 peak_bps: _,
             }) => {
-                let sha = if verify_sha {
+                let sha = if opts.verify_sha {
                     let p = dpath.clone();
                     match tokio::task::spawn_blocking(move || {
                         turbo_engine::hash::sha256_file_hex(&p)
@@ -186,10 +487,7 @@ fn spawn_job_monitor(state: &AppState, job_id: String, verify_sha: bool) {
                 } else {
                     None
                 };
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
+                let now = now_unix();
                 let rec = HistoryRecord {
                     id: job_id.clone(),
                     filename: meta.filename,
@@ -199,7 +497,6 @@ fn spawn_job_monitor(state: &AppState, job_id: String, verify_sha: bool) {
                     avg_speed_bps: avg_bps,
                     completed_at: now,
                 };
-                // Bounded retry on SQLite completion transaction (V4-MED-03 fixed)
                 let mut committed = false;
                 for (attempt, delay_ms) in [0u64, 250, 750].iter().enumerate() {
                     if *delay_ms > 0 {
@@ -227,6 +524,14 @@ fn spawn_job_monitor(state: &AppState, job_id: String, verify_sha: bool) {
                         &logs,
                         &format!("INFO: Completed download '{}'.", rec.filename),
                     );
+                    if opts.notifications {
+                        let _ = app
+                            .notification()
+                            .builder()
+                            .title("Download Complete")
+                            .body(format!("{} finished downloading.", rec.filename))
+                            .show();
+                    }
                 }
             }
             Some(JobStatus::Paused) => {
@@ -248,6 +553,14 @@ fn spawn_job_monitor(state: &AppState, job_id: String, verify_sha: bool) {
                 if let Err(e) = db.update_task_state(&job_id, "failed") {
                     AppState::push_log_arc(&logs, &format!("ERROR persisting failed state: {e}"));
                 }
+                if opts.notifications {
+                    let _ = app
+                        .notification()
+                        .builder()
+                        .title("Download Failed")
+                        .body(format!("{} ({code})", meta.filename))
+                        .show();
+                }
             }
             Some(JobStatus::Cancelled) => {
                 AppState::release_path_arc(&reserved, &dpath);
@@ -262,29 +575,39 @@ fn spawn_job_monitor(state: &AppState, job_id: String, verify_sha: bool) {
 }
 
 async fn enqueue_internal(
+    app: &AppHandle,
     state: &AppState,
-    existing_id: Option<String>,
-    existing_dest: Option<PathBuf>,
-    existing_chunk_size: Option<u64>,
-    start_paused: bool,
-    chat_id: i64,
-    message_id: i32,
+    req: EnqueueRequest,
 ) -> Result<String, String> {
     let settings = state.db.load_settings()?;
-    let (source, raw_name, size) = state.tg.build_chunk_source(chat_id, message_id).await?;
+    let (source, raw_name, size) = state
+        .tg
+        .build_chunk_source(req.chat_id, req.message_id)
+        .await?;
     let base_dir = PathBuf::from(&settings.download_dir);
     std::fs::create_dir_all(&base_dir).map_err(|e| format!("Cannot create download_dir: {e}"))?;
 
-    let dest = match existing_dest {
+    let dest = match req.existing_dest {
         Some(p) => {
             let safe = validate_restored_path(&base_dir, &p)?;
             state.reserve_existing_path(&safe)?;
             safe
         }
-        None => state.reserve_destination(&base_dir, &raw_name)?,
+        None => {
+            let channel_title = state.tg.get_cached_chat_title(req.chat_id).await;
+            let ts = req.date_unix.unwrap_or_else(now_unix);
+            state.reserve_organized_destination(
+                &base_dir,
+                channel_title.as_deref(),
+                ts,
+                &raw_name,
+                settings.organize_by_channel,
+            )?
+        }
     };
 
-    let task_chunk_size = existing_chunk_size
+    let task_chunk_size = req
+        .existing_chunk_size
         .filter(|&c| is_supported_chunk_size(c))
         .unwrap_or_else(|| {
             if is_supported_chunk_size(settings.chunk_size_bytes) {
@@ -294,8 +617,10 @@ async fn enqueue_internal(
             }
         });
 
-    let id = existing_id.unwrap_or_else(|| Uuid::new_v4().to_string());
-    let source_id = format!("tg:{chat_id}:{message_id}");
+    let id = req
+        .existing_id
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let source_id = format!("tg:{}:{}", req.chat_id, req.message_id);
     let spec = JobSpec {
         id: id.clone(),
         source_id,
@@ -304,11 +629,11 @@ async fn enqueue_internal(
     };
 
     let dest_str = dest.display().to_string();
-    let initial_state = if start_paused { "paused" } else { "queued" };
+    let initial_state = if req.start_paused { "paused" } else { "queued" };
     if let Err(e) = state.db.upsert_task(&PersistedTask {
         id: id.clone(),
-        chat_id,
-        message_id,
+        chat_id: req.chat_id,
+        message_id: req.message_id,
         filename: raw_name.clone(),
         dest_path: dest_str.clone(),
         size_bytes: size,
@@ -322,8 +647,8 @@ async fn enqueue_internal(
     state.meta.lock().unwrap().insert(
         id.clone(),
         JobMeta {
-            chat_id,
-            message_id,
+            chat_id: req.chat_id,
+            message_id: req.message_id,
             filename: raw_name.clone(),
             dest_path: dest_str,
             size_bytes: size,
@@ -331,7 +656,7 @@ async fn enqueue_internal(
         },
     );
 
-    if start_paused {
+    if req.start_paused {
         state
             .queue
             .add_paused_with_chunk_size(spec, source, Some(task_chunk_size));
@@ -347,22 +672,104 @@ async fn enqueue_internal(
     state.push_log(&format!(
         "INFO: Enqueued download '{raw_name}' ({size} bytes, chunk={task_chunk_size} B)."
     ));
-    spawn_job_monitor(state, id.clone(), settings.verify_sha256);
+    spawn_job_monitor(
+        app.clone(),
+        state,
+        id.clone(),
+        MonitorOpts {
+            verify_sha: settings.verify_sha256,
+            notifications: settings.notifications,
+        },
+    );
 
     Ok(id)
 }
 
 #[tauri::command]
 pub async fn dl_enqueue(
+    app: AppHandle,
     state: State<'_, AppState>,
     chat_id: i64,
     message_id: i32,
 ) -> Result<String, String> {
-    enqueue_internal(&state, None, None, None, false, chat_id, message_id).await
+    enqueue_internal(
+        &app,
+        &state,
+        EnqueueRequest {
+            existing_id: None,
+            existing_dest: None,
+            existing_chunk_size: None,
+            start_paused: false,
+            chat_id,
+            message_id,
+            date_unix: None,
+        },
+    )
+    .await
+}
+
+/// Direct `t.me/<channel>/<msg_id>` or `t.me/c/<id>/<msg_id>` download command (TDL parity).
+#[tauri::command]
+pub async fn dl_enqueue_link(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    link: String,
+    include_album: Option<bool>,
+) -> Result<Vec<String>, String> {
+    let resolved = state.tg.resolve_link_or_username(&link).await?;
+    let Some(msg_id) = resolved.message_id else {
+        return Err(
+            "Link points to a channel/user rather than a specific message ID. Open it in the browser or include /<message_id>."
+                .into(),
+        );
+    };
+
+    let use_album = include_album.unwrap_or(true) && resolved.album_items.len() > 1;
+    let mut enqueued_ids = Vec::new();
+    if use_album {
+        for item in &resolved.album_items {
+            let job_id = enqueue_internal(
+                &app,
+                &state,
+                EnqueueRequest {
+                    existing_id: None,
+                    existing_dest: None,
+                    existing_chunk_size: None,
+                    start_paused: false,
+                    chat_id: item.chat_id,
+                    message_id: item.message_id,
+                    date_unix: Some(item.date_unix),
+                },
+            )
+            .await?;
+            enqueued_ids.push(job_id);
+        }
+    } else {
+        let date_unix = resolved.media_item.as_ref().map(|m| m.date_unix);
+        let job_id = enqueue_internal(
+            &app,
+            &state,
+            EnqueueRequest {
+                existing_id: None,
+                existing_dest: None,
+                existing_chunk_size: None,
+                start_paused: false,
+                chat_id: resolved.chat.id,
+                message_id: msg_id,
+                date_unix,
+            },
+        )
+        .await?;
+        enqueued_ids.push(job_id);
+    }
+    Ok(enqueued_ids)
 }
 
 #[tauri::command]
-pub async fn dl_restore_pending(state: State<'_, AppState>) -> Result<usize, String> {
+pub async fn dl_restore_pending(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
     let settings = state.db.load_settings()?;
     let pending = state.db.list_pending_tasks()?;
     let mut restored = 0usize;
@@ -371,16 +778,19 @@ pub async fn dl_restore_pending(state: State<'_, AppState>) -> Result<usize, Str
         if state.queue.status(&t.id).is_some() {
             continue;
         }
-        // Respect `auto_resume`: if disabled, restore pending tasks in paused state so user can resume manually.
         let start_paused = !settings.auto_resume || t.state == "paused" || t.state == "failed";
         match enqueue_internal(
+            &app,
             &state,
-            Some(t.id.clone()),
-            Some(PathBuf::from(&t.dest_path)),
-            Some(t.chunk_size),
-            start_paused,
-            t.chat_id,
-            t.message_id,
+            EnqueueRequest {
+                existing_id: Some(t.id.clone()),
+                existing_dest: Some(PathBuf::from(&t.dest_path)),
+                existing_chunk_size: Some(t.chunk_size),
+                start_paused,
+                chat_id: t.chat_id,
+                message_id: t.message_id,
+                date_unix: None,
+            },
         )
         .await
         {
@@ -412,10 +822,8 @@ pub fn dl_pause(state: State<'_, AppState>, id: String) -> Result<(), String> {
     state.db.update_task_state(&id, "paused")
 }
 
-/// Persists `"queued"` BEFORE starting the job (rolling back if resume fails), then attaches the monitor
-/// unconditionally (V4-HIGH-02 & V4-MED-04 fixed).
 #[tauri::command]
-pub fn dl_resume(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+pub fn dl_resume(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<bool, String> {
     let settings = state.db.load_settings()?;
     let prev = state.queue.status(&id);
     let prev_label = match prev {
@@ -425,7 +833,15 @@ pub fn dl_resume(state: State<'_, AppState>, id: String) -> Result<bool, String>
     state.db.update_task_state(&id, "queued")?;
     let ok = state.queue.resume(&id);
     if ok {
-        spawn_job_monitor(&state, id, settings.verify_sha256);
+        spawn_job_monitor(
+            app,
+            &state,
+            id,
+            MonitorOpts {
+                verify_sha: settings.verify_sha256,
+                notifications: settings.notifications,
+            },
+        );
     } else {
         let _ = state.db.update_task_state(&id, prev_label);
     }
@@ -452,7 +868,7 @@ pub fn dl_pause_all(state: State<'_, AppState>) -> Result<usize, String> {
 }
 
 #[tauri::command]
-pub fn dl_resume_all(state: State<'_, AppState>) -> Result<usize, String> {
+pub fn dl_resume_all(app: AppHandle, state: State<'_, AppState>) -> Result<usize, String> {
     let settings = state.db.load_settings()?;
     let mut resumed = 0usize;
     for id in state.queue.list_ids() {
@@ -464,7 +880,15 @@ pub fn dl_resume_all(state: State<'_, AppState>) -> Result<usize, String> {
             };
             if state.db.update_task_state(&id, "queued").is_ok() {
                 if state.queue.resume(&id) {
-                    spawn_job_monitor(&state, id, settings.verify_sha256);
+                    spawn_job_monitor(
+                        app.clone(),
+                        &state,
+                        id,
+                        MonitorOpts {
+                            verify_sha: settings.verify_sha256,
+                            notifications: settings.notifications,
+                        },
+                    );
                     resumed += 1;
                 } else {
                     let _ = state.db.update_task_state(&id, prev);
@@ -514,7 +938,6 @@ pub async fn dl_cancel_all(state: State<'_, AppState>) -> Result<usize, String> 
     Ok(ids.len())
 }
 
-/// Awaits terminal engine cancellation BEFORE releasing the destination reservation or deleting the DB row (V4-HIGH-03 fixed).
 #[tauri::command]
 pub async fn dl_cancel(state: State<'_, AppState>, id: String) -> Result<(), String> {
     state.queue.cancel(&id);
@@ -525,7 +948,6 @@ pub async fn dl_cancel(state: State<'_, AppState>, id: String) -> Result<(), Str
     state.db.delete_task(&id)
 }
 
-/// Awaits terminal engine cancellation BEFORE removing the queue entry, meta, or path reservation (V4-HIGH-03 & V4-HIGH-04 fixed).
 #[tauri::command]
 pub async fn dl_remove(state: State<'_, AppState>, id: String) -> Result<bool, String> {
     state.queue.cancel(&id);
@@ -620,12 +1042,12 @@ pub fn update_settings(
         global_workers: validated.global_workers,
     });
     state.push_log(&format!(
-        "INFO: Settings updated (chunk={} KiB, mode={}, global_workers={}, max_concurrent={}, retries={}). New chunk size applies to new downloads only.",
+        "INFO: Settings updated (chunk={} KiB, mode={}, global_workers={}, max_concurrent={}, organize={}).",
         validated.chunk_size_bytes / 1024,
         validated.worker_mode,
         validated.global_workers,
         validated.max_concurrent,
-        validated.max_retries
+        validated.organize_by_channel
     ));
     Ok(validated)
 }

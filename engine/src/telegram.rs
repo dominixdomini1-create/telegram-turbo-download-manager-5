@@ -1,29 +1,48 @@
 //! Real Telegram MTProto integration using `grammers-client 0.7` (MIT / Apache-2.0).
-//! Verified against grammers-client 0.7.0 APIs:
-//! - `invoke_in_dc(&request, dc_id)` request-first argument order (F-NEW-01 fixed)
-//! - `SignInError::InvalidPassword` unit variant with safe state reset (F-NEW-02 fixed)
-//! - `client.sign_out().await` + drop(client) instead of panicking `sign_out_disconnect()` (F-NEW-03 fixed)
-//! - Automatic `FILE_REFERENCE_EXPIRED` refresh by re-fetching the source message (F-013)
-//! - Explicit `cdn_supported: false` (CDN remains scoped as unsupported)
-//! - V11: In-memory dialog/peer cache, single-flight refresh deduplication, FloodWait cooldown
-//!   preservation, cursor pagination (`offset_id`), and grammers `(value: N)` FloodWait parsing.
+//!
+//! V12 Capabilities & Hardening:
+//! - Persistent versioned DPAPI session vault (`SessionEnvelope` v1) + DPAPI API credential vault
+//! - Automatic non-destructive V11 raw-DPAPI -> V12 envelope migration with `.v11.bak` backup
+//! - Automatic startup session restoration (`auto_restore`) without showing login screen
+//! - Safe shutdown (`shutdown_disconnect`) that NEVER invokes Telegram `sign_out()`
+//! - Explicit logout (`logout`) and explicit credential wipe
+//! - FloodWait-protected `DialogCache` with Archived Chats, Saved Messages, and direct `@username` / `t.me/...` resolution
+//! - `Media::Photo`, `Media::Document`, album (`grouped_id`), zero-RPC inline thumbnails, and lazy cached avatars
+//! - Clean-room TDL-parity workflows: direct `t.me/.../<msg_id>` downloads, filtered JSON chat/member export
+//!   with dry-run preview, single/album file uploads with real byte progress, and forward/clone with dry-run.
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use grammers_client::types::{Chat, Media};
+use grammers_client::types::media::Media;
+use grammers_client::types::photo_sizes::PhotoSize;
+use grammers_client::types::{Chat, InputMedia, InputMessage};
 use grammers_client::{Client, Config, InitParams, SignInError};
 use grammers_session::Session;
 use grammers_tl_types as tl;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncSeekExt, ReadBuf};
 use tokio::sync::{Mutex, RwLock};
 
+use crate::export::{
+    classify_media_kind, matches_export_filter, write_json_export_atomic, ExportChatResult,
+    ExportFilter, ExportMembersResult, ExportedMember, ExportedMessage, ForwardResult,
+    UploadResult,
+};
+use crate::links::{
+    expand_stripped_jpeg, jpeg_bytes_to_data_url, parse_telegram_target, TelegramTarget,
+};
+use crate::redact::redact_secrets;
 use crate::source::{ChunkRequest, ChunkSource, FetchError};
-use crate::vault;
+use crate::vault::{self, LoadedSession, SessionEnvelopeMeta, SessionVaultStatus, VaultError};
 
 const DIALOG_CACHE_TTL: Duration = Duration::from_secs(300);
 const DIALOG_SINGLEFLIGHT_FRESH_WINDOW: Duration = Duration::from_secs(3);
@@ -42,6 +61,10 @@ pub struct ChatSummary {
     pub title: String,
     pub kind: String,
     pub username: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub has_photo: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -62,6 +85,14 @@ pub struct MediaItem {
     pub mime_type: String,
     pub date_unix: i64,
     pub dc_id: Option<u32>,
+    #[serde(default)]
+    pub media_kind: String,
+    #[serde(default)]
+    pub grouped_id: Option<i64>,
+    #[serde(default)]
+    pub caption: String,
+    #[serde(default)]
+    pub thumbnail_data_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -72,6 +103,14 @@ pub struct MediaPage {
     pub scanned_messages: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResolvedLinkResult {
+    pub chat: ChatSummary,
+    pub message_id: Option<i32>,
+    pub media_item: Option<MediaItem>,
+    pub album_items: Vec<MediaItem>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case")]
 pub enum LiveAuthState {
@@ -79,6 +118,28 @@ pub enum LiveAuthState {
     AwaitingCode { phone: String },
     AwaitingPassword { hint: String },
     Ready { account: TelegramAccountInfo },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoRestoreResult {
+    pub state: LiveAuthState,
+    pub restored: bool,
+    pub migrated_from_v11: bool,
+    pub recovered_from_backup: bool,
+    pub has_saved_credentials: bool,
+    pub saved_api_id: Option<i32>,
+    pub vault_status: SessionVaultStatus,
+    pub warning: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedSessionDiagnostics {
+    pub session_path: String,
+    pub credentials_path: String,
+    pub has_saved_credentials: bool,
+    pub saved_api_id: Option<i32>,
+    pub vault_status: SessionVaultStatus,
 }
 
 enum PendingLogin {
@@ -134,6 +195,28 @@ impl<P: Clone> DialogCache<P> {
 
     pub async fn get_peer(&self, chat_id: i64) -> Option<P> {
         self.inner.lock().await.peers.get(&chat_id).cloned()
+    }
+
+    pub async fn get_summary(&self, chat_id: i64) -> Option<ChatSummary> {
+        self.inner
+            .lock()
+            .await
+            .summaries
+            .iter()
+            .find(|s| s.id == chat_id)
+            .cloned()
+    }
+
+    /// Inserts or updates a directly resolved peer (e.g., from `@username` or `t.me/...`)
+    /// so it can be browsed or downloaded immediately without invoking `messages.getDialogs`.
+    pub async fn upsert_peer(&self, summary: ChatSummary, peer: P) {
+        let mut g = self.inner.lock().await;
+        g.peers.insert(summary.id, peer);
+        if let Some(existing) = g.summaries.iter_mut().find(|s| s.id == summary.id) {
+            *existing = summary;
+        } else {
+            g.summaries.insert(0, summary);
+        }
     }
 
     pub async fn flood_wait_remaining(&self) -> Option<u64> {
@@ -222,7 +305,7 @@ impl<P: Clone> DialogCache<P> {
             }
         }
 
-        let fetch_limit = limit.clamp(100, 200);
+        let fetch_limit = limit.clamp(100, 250);
         match fetch_fn(fetch_limit).await {
             Ok(pairs) => {
                 let mut g = self.inner.lock().await;
@@ -282,22 +365,32 @@ fn remaining_flood(slot: &mut Option<Instant>, now: Instant) -> Option<u64> {
 
 pub struct TelegramSessionManager {
     session_vault_path: PathBuf,
+    credentials_vault_path: PathBuf,
     client: Mutex<Option<Client>>,
     pending: Mutex<PendingLogin>,
     state: Mutex<LiveAuthState>,
     last_warning: Mutex<Option<String>>,
+    envelope_meta: Mutex<Option<SessionEnvelopeMeta>>,
     dialogs: DialogCache<Chat>,
+    avatar_cache: Mutex<HashMap<i64, Option<String>>>,
 }
 
 impl TelegramSessionManager {
     pub fn new(session_vault_path: PathBuf) -> Self {
+        let credentials_vault_path = session_vault_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("api_credentials.dpapi");
         Self {
             session_vault_path,
+            credentials_vault_path,
             client: Mutex::new(None),
             pending: Mutex::new(PendingLogin::None),
             state: Mutex::new(LiveAuthState::Disconnected),
             last_warning: Mutex::new(None),
+            envelope_meta: Mutex::new(None),
             dialogs: DialogCache::new(),
+            avatar_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -313,64 +406,296 @@ impl TelegramSessionManager {
         self.dialogs.flood_wait_remaining().await
     }
 
-    async fn load_or_create_session(&self) -> Session {
-        if self.session_vault_path.exists() {
-            match vault::load_protected_file(&self.session_vault_path) {
-                Ok(bytes) => match Session::load(&bytes) {
-                    Ok(sess) => return sess,
-                    Err(e) => {
-                        *self.last_warning.lock().await = Some(format!(
-                            "Saved Telegram session could not be parsed ({e}); starting fresh session."
-                        ));
-                    }
+    pub fn session_path(&self) -> &Path {
+        &self.session_vault_path
+    }
+
+    pub fn credentials_path(&self) -> &Path {
+        &self.credentials_vault_path
+    }
+
+    /// Returns safe, redacted session storage diagnostics (never returns `api_hash` or session bytes).
+    pub fn diagnostics(&self) -> SavedSessionDiagnostics {
+        let vault_status = vault::inspect_session_vault(&self.session_vault_path);
+        let saved_creds = vault::load_api_credentials(&self.credentials_vault_path)
+            .ok()
+            .flatten();
+        SavedSessionDiagnostics {
+            session_path: self.session_vault_path.to_string_lossy().to_string(),
+            credentials_path: self.credentials_vault_path.to_string_lossy().to_string(),
+            has_saved_credentials: saved_creds.is_some(),
+            saved_api_id: saved_creds.map(|c| c.api_id),
+            vault_status,
+        }
+    }
+
+    /// Loads an existing session from disk with V11->V12 migration and `.bak` fallback.
+    /// NEVER silently overwrites or deletes a corrupt/undecryptable file.
+    async fn load_session_strict(&self) -> Result<(Option<Session>, bool, bool), VaultError> {
+        match vault::load_session_with_backup_fallback(&self.session_vault_path) {
+            Ok((LoadedSession::Missing, _)) => Ok((None, false, false)),
+            Ok((
+                LoadedSession::Loaded {
+                    session_bytes,
+                    meta,
+                    migrated_from_v11,
                 },
-                Err(e) => {
-                    *self.last_warning.lock().await = Some(format!(
-                        "Saved DPAPI session could not be decrypted ({e}); starting fresh session."
-                    ));
+                recovered_from_backup,
+            )) => {
+                let sess = Session::load(&session_bytes)
+                    .map_err(|e| VaultError::InvalidSessionPayload(e.to_string()))?;
+                *self.envelope_meta.lock().await = Some(meta);
+                Ok((Some(sess), migrated_from_v11, recovered_from_backup))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn persist_session_for_account(
+        &self,
+        client: &Client,
+        account_id: Option<i64>,
+    ) -> Result<(), String> {
+        let bytes = client.session().save();
+        let existing_created = self
+            .envelope_meta
+            .lock()
+            .await
+            .as_ref()
+            .map(|m| m.created_unix);
+        let meta = vault::save_session_envelope(
+            &self.session_vault_path,
+            &bytes,
+            account_id,
+            existing_created,
+        )
+        .map_err(|e| {
+            format!(
+                "Failed to save DPAPI-protected session: {}",
+                redact_secrets(&e.to_string())
+            )
+        })?;
+        *self.envelope_meta.lock().await = Some(meta);
+        Ok(())
+    }
+
+    fn persist_credentials(&self, api_id: i32, api_hash: &str) -> Result<(), String> {
+        vault::save_api_credentials(&self.credentials_vault_path, api_id, api_hash)
+            .map(|_| ())
+            .map_err(|e| {
+                format!(
+                    "Failed to save DPAPI-protected API credentials: {}",
+                    redact_secrets(&e.to_string())
+                )
+            })
+    }
+
+    /// Automatic startup session restoration (V12 Milestone 1):
+    /// 1. Checks for saved DPAPI API credentials (`api_credentials.dpapi`) and session vault
+    ///    (`telegram_session.dpapi`, automatically migrating legacy V11 raw-DPAPI format).
+    /// 2. Connects to Telegram MTProto and verifies `is_authorized()`.
+    /// 3. If authorized, updates `last_restored_unix` atomically and returns `restored = true`
+    ///    so the UI enters the authenticated workspace directly without showing the login screen.
+    /// 4. If a stored session exists but fails decryption/parsing, preserves the file untouched
+    ///    and returns an actionable recovery message in `error`.
+    pub async fn auto_restore(&self) -> AutoRestoreResult {
+        let initial_status = vault::inspect_session_vault(&self.session_vault_path);
+
+        // If already Ready in memory, return immediately.
+        if let LiveAuthState::Ready { account } = self.state.lock().await.clone() {
+            let saved = vault::load_api_credentials(&self.credentials_vault_path)
+                .ok()
+                .flatten();
+            return AutoRestoreResult {
+                state: LiveAuthState::Ready { account },
+                restored: true,
+                migrated_from_v11: false,
+                recovered_from_backup: false,
+                has_saved_credentials: saved.is_some(),
+                saved_api_id: saved.map(|c| c.api_id),
+                vault_status: initial_status,
+                warning: None,
+                error: None,
+            };
+        }
+
+        let creds = match vault::load_api_credentials(&self.credentials_vault_path) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                let warning = if initial_status.exists {
+                    Some(
+                        "A saved Telegram session was found, but API credentials are not yet stored in this vault. Enter your API ID and API Hash once to restore it."
+                            .to_string(),
+                    )
+                } else {
+                    None
+                };
+                return AutoRestoreResult {
+                    state: LiveAuthState::Disconnected,
+                    restored: false,
+                    migrated_from_v11: false,
+                    recovered_from_backup: false,
+                    has_saved_credentials: false,
+                    saved_api_id: None,
+                    vault_status: initial_status,
+                    warning,
+                    error: None,
+                };
+            }
+            Err(e) => {
+                return AutoRestoreResult {
+                    state: LiveAuthState::Disconnected,
+                    restored: false,
+                    migrated_from_v11: false,
+                    recovered_from_backup: false,
+                    has_saved_credentials: false,
+                    saved_api_id: None,
+                    vault_status: initial_status,
+                    warning: None,
+                    error: Some(redact_secrets(&e.to_string())),
+                };
+            }
+        };
+
+        let (maybe_session, migrated_from_v11, recovered_from_backup) = match self
+            .load_session_strict()
+            .await
+        {
+            Ok(triple) => triple,
+            Err(e) => {
+                return AutoRestoreResult {
+                        state: LiveAuthState::Disconnected,
+                        restored: false,
+                        migrated_from_v11: false,
+                        recovered_from_backup: false,
+                        has_saved_credentials: true,
+                        saved_api_id: Some(creds.api_id),
+                        vault_status: vault::inspect_session_vault(&self.session_vault_path),
+                        warning: None,
+                        error: Some(format!(
+                            "Saved Telegram session could not be restored ({}). Existing file was preserved untouched.",
+                            redact_secrets(&e.to_string())
+                        )),
+                    };
+            }
+        };
+
+        let Some(session) = maybe_session else {
+            return AutoRestoreResult {
+                state: LiveAuthState::Disconnected,
+                restored: false,
+                migrated_from_v11: false,
+                recovered_from_backup: false,
+                has_saved_credentials: true,
+                saved_api_id: Some(creds.api_id),
+                vault_status: vault::inspect_session_vault(&self.session_vault_path),
+                warning: None,
+                error: None,
+            };
+        };
+
+        match self
+            .connect_with_session(creds.api_id, creds.api_hash.clone(), session)
+            .await
+        {
+            Ok(LiveAuthState::Ready { account }) => {
+                let mut warn_parts = Vec::new();
+                if migrated_from_v11 {
+                    warn_parts.push(
+                        "Migrated V11 Telegram session to V12 versioned DPAPI envelope (.v11.bak preserved)."
+                            .to_string(),
+                    );
+                }
+                if recovered_from_backup {
+                    warn_parts.push(
+                        "Recovered Telegram session automatically from verified .bak backup."
+                            .to_string(),
+                    );
+                }
+                AutoRestoreResult {
+                    state: LiveAuthState::Ready { account },
+                    restored: true,
+                    migrated_from_v11,
+                    recovered_from_backup,
+                    has_saved_credentials: true,
+                    saved_api_id: Some(creds.api_id),
+                    vault_status: vault::inspect_session_vault(&self.session_vault_path),
+                    warning: if warn_parts.is_empty() {
+                        None
+                    } else {
+                        Some(warn_parts.join(" "))
+                    },
+                    error: None,
                 }
             }
+            Ok(other_state) => AutoRestoreResult {
+                state: other_state,
+                restored: false,
+                migrated_from_v11,
+                recovered_from_backup,
+                has_saved_credentials: true,
+                saved_api_id: Some(creds.api_id),
+                vault_status: vault::inspect_session_vault(&self.session_vault_path),
+                warning: Some(
+                    "Saved Telegram session is no longer authorized (expired or revoked in Telegram). Please sign in again."
+                        .to_string(),
+                ),
+                error: None,
+            },
+            Err(e) => AutoRestoreResult {
+                state: LiveAuthState::Disconnected,
+                restored: false,
+                migrated_from_v11,
+                recovered_from_backup,
+                has_saved_credentials: true,
+                saved_api_id: Some(creds.api_id),
+                vault_status: vault::inspect_session_vault(&self.session_vault_path),
+                warning: None,
+                error: Some(redact_secrets(&e)),
+            },
         }
-        Session::new()
     }
 
-    async fn persist_session(&self, client: &Client) -> Result<(), String> {
-        let bytes = client.session().save();
-        vault::save_protected_file(&self.session_vault_path, &bytes)
-            .map_err(|e| format!("Failed to save DPAPI-protected session: {e}"))
-    }
-
-    pub async fn connect_and_restore(
+    async fn connect_with_session(
         &self,
         api_id: i32,
         api_hash: String,
+        session: Session,
     ) -> Result<LiveAuthState, String> {
-        let session = self.load_or_create_session().await;
         let client = Client::connect(Config {
             session,
             api_id,
-            api_hash,
+            api_hash: api_hash.clone(),
             params: InitParams {
                 device_model: "Windows 11 x64".into(),
                 system_version: "Windows 11".into(),
-                app_version: "1.1.0".into(),
+                app_version: "1.2.0".into(),
                 ..Default::default()
             },
         })
         .await
-        .map_err(|e| format!("MTProto connection failed: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "MTProto connection failed: {}",
+                redact_secrets(&e.to_string())
+            )
+        })?;
 
-        let authorized = client
-            .is_authorized()
-            .await
-            .map_err(|e| format!("Authorization check failed: {e}"))?;
+        let authorized = client.is_authorized().await.map_err(|e| {
+            format!(
+                "Authorization check failed: {}",
+                redact_secrets(&e.to_string())
+            )
+        })?;
 
         let new_state = if authorized {
             let me = client
                 .get_me()
                 .await
-                .map_err(|e| format!("get_me failed: {e}"))?;
-            self.persist_session(&client).await?;
+                .map_err(|e| format!("get_me failed: {}", redact_secrets(&e.to_string())))?;
+            self.persist_credentials(api_id, &api_hash)?;
+            self.persist_session_for_account(&client, Some(me.id()))
+                .await?;
             LiveAuthState::Ready {
                 account: TelegramAccountInfo {
                     id: me.id(),
@@ -384,9 +709,43 @@ impl TelegramSessionManager {
         };
 
         self.dialogs.clear().await;
+        self.avatar_cache.lock().await.clear();
         *self.client.lock().await = Some(client);
         *self.state.lock().await = new_state.clone();
         Ok(new_state)
+    }
+
+    pub async fn connect_and_restore(
+        &self,
+        api_id: i32,
+        api_hash: String,
+    ) -> Result<LiveAuthState, String> {
+        let session = match self.load_session_strict().await {
+            Ok((Some(sess), migrated, recovered)) => {
+                if migrated {
+                    *self.last_warning.lock().await = Some(
+                        "Migrated V11 Telegram session to V12 DPAPI envelope (.v11.bak preserved)."
+                            .to_string(),
+                    );
+                } else if recovered {
+                    *self.last_warning.lock().await =
+                        Some("Recovered Telegram session from verified .bak backup.".to_string());
+                }
+                sess
+            }
+            Ok((None, _, _)) => Session::new(),
+            Err(e) => {
+                // NEVER overwrite or wipe an unreadable existing vault automatically.
+                let msg = format!(
+                    "Existing Telegram session vault could not be loaded ({}). File was preserved untouched; use explicit logout or reset data to start a fresh session.",
+                    redact_secrets(&e.to_string())
+                );
+                *self.last_warning.lock().await = Some(msg.clone());
+                return Err(msg);
+            }
+        };
+
+        self.connect_with_session(api_id, api_hash, session).await
     }
 
     pub async fn request_login_code(
@@ -395,17 +754,49 @@ impl TelegramSessionManager {
         api_hash: String,
         phone: String,
     ) -> Result<LiveAuthState, String> {
-        let _ = self.connect_and_restore(api_id, api_hash).await?;
+        // Save API credentials safely so auto-restore works immediately on next launch.
+        self.persist_credentials(api_id, &api_hash)?;
+
+        // Try restoring first; if already authorized, do not start a duplicate login flow.
+        let restored = match self.load_session_strict().await {
+            Ok((Some(sess), _, _)) => {
+                self.connect_with_session(api_id, api_hash.clone(), sess)
+                    .await?
+            }
+            Ok((None, _, _)) => {
+                self.connect_with_session(api_id, api_hash.clone(), Session::new())
+                    .await?
+            }
+            Err(e) => {
+                // Start a fresh in-memory session for explicit new login, WITHOUT deleting the old file until sign-in succeeds.
+                *self.last_warning.lock().await = Some(format!(
+                    "Previous session file could not be unlocked ({}); requesting fresh login code.",
+                    redact_secrets(&e.to_string())
+                ));
+                self.connect_with_session(api_id, api_hash.clone(), Session::new())
+                    .await?
+            }
+        };
+
+        if let LiveAuthState::Ready { account } = restored {
+            return Ok(LiveAuthState::Ready { account });
+        }
+
         let client = self
             .client
             .lock()
             .await
             .clone()
             .ok_or_else(|| "Client not connected".to_string())?;
-        let token = client
-            .request_login_code(&phone)
-            .await
-            .map_err(|e| format_rpc_error("auth", &format!("request_login_code failed: {e}")))?;
+        let token = client.request_login_code(&phone).await.map_err(|e| {
+            format_rpc_error(
+                "auth",
+                &format!(
+                    "request_login_code failed: {}",
+                    redact_secrets(&e.to_string())
+                ),
+            )
+        })?;
         *self.pending.lock().await = PendingLogin::Code(token);
         let st = LiveAuthState::AwaitingCode { phone };
         *self.state.lock().await = st.clone();
@@ -428,8 +819,10 @@ impl TelegramSessionManager {
             Ok(user) => {
                 *guard = PendingLogin::None;
                 drop(guard);
-                self.persist_session(&client).await?;
+                self.persist_session_for_account(&client, Some(user.id()))
+                    .await?;
                 self.dialogs.clear().await;
+                self.avatar_cache.lock().await.clear();
                 let st = LiveAuthState::Ready {
                     account: TelegramAccountInfo {
                         id: user.id(),
@@ -452,7 +845,10 @@ impl TelegramSessionManager {
             Err(SignInError::InvalidCode) => {
                 Err("Invalid login code. Please check the code and try again.".into())
             }
-            Err(e) => Err(format_rpc_error("auth", &format!("Sign-in failed: {e}"))),
+            Err(e) => Err(format_rpc_error(
+                "auth",
+                &format!("Sign-in failed: {}", redact_secrets(&e.to_string())),
+            )),
         }
     }
 
@@ -475,8 +871,10 @@ impl TelegramSessionManager {
         };
         match client.check_password(*pwd_token, password).await {
             Ok(user) => {
-                self.persist_session(&client).await?;
+                self.persist_session_for_account(&client, Some(user.id()))
+                    .await?;
                 self.dialogs.clear().await;
+                self.avatar_cache.lock().await.clear();
                 let st = LiveAuthState::Ready {
                     account: TelegramAccountInfo {
                         id: user.id(),
@@ -499,32 +897,68 @@ impl TelegramSessionManager {
                 *self.state.lock().await = LiveAuthState::Disconnected;
                 Err(format_rpc_error(
                     "auth",
-                    &format!("2FA verification failed ({e}); please restart login."),
+                    &format!(
+                        "2FA verification failed ({}); please restart login.",
+                        redact_secrets(&e.to_string())
+                    ),
                 ))
             }
         }
     }
 
-    /// Safe logout compatible with `grammers-client 0.7.0`: calls `sign_out()` and drops `Client`
-    /// instead of panicking `sign_out_disconnect()` (F-NEW-03 fixed).
-    pub async fn logout(&self) -> Result<(), String> {
+    /// Normal application shutdown handler (V12 Milestone 1):
+    /// Persists the latest authorized session state (including any newly authorized DCs)
+    /// and cleanly drops the MTProto `Client` WITHOUT calling Telegram `sign_out()` and
+    /// WITHOUT deleting any persisted session or credential files.
+    pub async fn shutdown_disconnect(&self) {
+        let current_account_id = match &*self.state.lock().await {
+            LiveAuthState::Ready { account } => Some(account.id),
+            _ => None,
+        };
+        if let Some(client) = self.client.lock().await.take() {
+            if current_account_id.is_some() {
+                let _ = self
+                    .persist_session_for_account(&client, current_account_id)
+                    .await;
+            }
+            drop(client);
+        }
+        *self.pending.lock().await = PendingLogin::None;
+        *self.state.lock().await = LiveAuthState::Disconnected;
+    }
+
+    /// Explicit user-initiated logout compatible with `grammers-client 0.7.0`:
+    /// Calls `sign_out()`, drops `Client`, and deletes stored session vault files.
+    /// When `wipe_credentials` is true, also deletes `api_credentials.dpapi`.
+    pub async fn logout_with_options(&self, wipe_credentials: bool) -> Result<(), String> {
         let mut errors = Vec::new();
         if let Some(client) = self.client.lock().await.take() {
             if let Err(e) = client.sign_out().await {
-                errors.push(format!("Remote Telegram sign_out failed: {e}"));
+                errors.push(format!(
+                    "Remote Telegram sign_out failed: {}",
+                    redact_secrets(&e.to_string())
+                ));
             }
             drop(client);
         }
         self.dialogs.clear().await;
+        self.avatar_cache.lock().await.clear();
         *self.pending.lock().await = PendingLogin::None;
+        *self.envelope_meta.lock().await = None;
         *self.state.lock().await = LiveAuthState::Disconnected;
-        if self.session_vault_path.exists() {
-            if let Err(e) = std::fs::remove_file(&self.session_vault_path) {
-                errors.push(format!("Failed to delete local DPAPI session vault: {e}"));
-            } else if self.session_vault_path.exists() {
-                errors.push("Local DPAPI session vault still exists after deletion attempt".into());
+
+        if let Err(e) = vault::remove_session_files(&self.session_vault_path) {
+            errors.push(format!("Failed to delete local DPAPI session vault: {e}"));
+        } else if self.session_vault_path.exists() {
+            errors.push("Local DPAPI session vault still exists after deletion attempt".into());
+        }
+
+        if wipe_credentials {
+            if let Err(e) = vault::remove_api_credentials(&self.credentials_vault_path) {
+                errors.push(format!("Failed to delete local API credentials vault: {e}"));
             }
         }
+
         if errors.is_empty() {
             Ok(())
         } else {
@@ -532,13 +966,17 @@ impl TelegramSessionManager {
         }
     }
 
+    /// Backwards-compatible explicit logout (deletes session vault, retains API credentials unless explicitly wiped).
+    pub async fn logout(&self) -> Result<(), String> {
+        self.logout_with_options(false).await
+    }
+
     /// Resolves a `Chat` peer from the in-memory dialog cache first to avoid calling
-    /// `messages.getDialogs` on every channel click or download enqueue (V11 FloodWait fix).
+    /// `messages.getDialogs` on every channel click or download enqueue (V11/V12 FloodWait fix).
     async fn resolve_chat(&self, client: &Client, chat_id: i64) -> Result<Chat, String> {
         if let Some(cached) = self.dialogs.get_peer(chat_id).await {
             return Ok(cached);
         }
-        // Only populate dialog cache if missing (e.g., task restore right after app launch).
         let _ = self
             .dialogs
             .get_or_refresh(200, false, |fetch_limit| {
@@ -551,8 +989,88 @@ impl TelegramSessionManager {
             .ok_or_else(|| format!("Chat {chat_id} not found in cached dialogs"))
     }
 
+    pub async fn get_cached_chat_title(&self, chat_id: i64) -> Option<String> {
+        self.dialogs.get_summary(chat_id).await.map(|s| s.title)
+    }
+
+    /// Resolves `@username`, `t.me/<username>`, `t.me/<username>/<msg_id>`, or `t.me/c/<id>/<msg_id>`.
+    /// Inserts resolved peers directly into `DialogCache` so opening/downloading needs zero `getDialogs`.
+    pub async fn resolve_link_or_username(
+        &self,
+        raw_input: &str,
+    ) -> Result<ResolvedLinkResult, String> {
+        let target = parse_telegram_target(raw_input)?;
+        let client = self
+            .client
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| "Not connected to Telegram".to_string())?;
+
+        match target {
+            TelegramTarget::Username { username } => {
+                let chat = client
+                    .resolve_username(&username)
+                    .await
+                    .map_err(|e| format_rpc_error("resolve", &e.to_string()))?
+                    .ok_or_else(|| {
+                        format!("Telegram user or channel '@{username}' was not found")
+                    })?;
+                let summary = summarize_chat(&chat, false);
+                self.dialogs.upsert_peer(summary.clone(), chat).await;
+                Ok(ResolvedLinkResult {
+                    chat: summary,
+                    message_id: None,
+                    media_item: None,
+                    album_items: Vec::new(),
+                })
+            }
+            TelegramTarget::PublicMessage {
+                username,
+                message_id,
+            } => {
+                let chat = client
+                    .resolve_username(&username)
+                    .await
+                    .map_err(|e| format_rpc_error("resolve", &e.to_string()))?
+                    .ok_or_else(|| format!("Telegram channel '@{username}' was not found"))?;
+                let summary = summarize_chat(&chat, false);
+                self.dialogs
+                    .upsert_peer(summary.clone(), chat.clone())
+                    .await;
+                let (media_item, album_items) =
+                    fetch_message_and_album(&client, &chat, message_id).await?;
+                Ok(ResolvedLinkResult {
+                    chat: summary,
+                    message_id: Some(message_id),
+                    media_item,
+                    album_items,
+                })
+            }
+            TelegramTarget::PrivateMessage {
+                channel_id,
+                message_id,
+            } => {
+                let chat = self.resolve_chat(&client, channel_id).await.map_err(|_| {
+                    format!(
+                        "Private channel {channel_id} not found in your loaded dialogs. Make sure your account is a member and refresh chats once."
+                    )
+                })?;
+                let summary = summarize_chat(&chat, false);
+                let (media_item, album_items) =
+                    fetch_message_and_album(&client, &chat, message_id).await?;
+                Ok(ResolvedLinkResult {
+                    chat: summary,
+                    message_id: Some(message_id),
+                    media_item,
+                    album_items,
+                })
+            }
+        }
+    }
+
     /// Lists dialogs using the in-memory cache with single-flight deduplication and FloodWait
-    /// preservation. Pass `force_refresh = true` only for explicit user-initiated refresh.
+    /// preservation. Includes Saved Messages and Archived Chats (`archived: true`).
     pub async fn list_chats(
         &self,
         limit: usize,
@@ -564,7 +1082,7 @@ impl TelegramSessionManager {
             .await
             .clone()
             .ok_or_else(|| "Not connected to Telegram".to_string())?;
-        let bounded_limit = limit.clamp(1, 200);
+        let bounded_limit = limit.clamp(1, 250);
         self.dialogs
             .get_or_refresh(bounded_limit, force_refresh, |fetch_limit| {
                 fetch_dialogs_rpc(client, fetch_limit)
@@ -572,9 +1090,49 @@ impl TelegramSessionManager {
             .await
     }
 
-    /// Loads downloadable document/video/audio/file messages from a specific chat using
-    /// the cached peer (ZERO `messages.getDialogs` RPCs on chat selection) and real
-    /// `offset_id` pagination.
+    /// Lazily fetches and caches a chat avatar thumbnail as a JPEG data URL.
+    pub async fn get_chat_avatar(&self, chat_id: i64) -> Result<Option<String>, String> {
+        if let Some(cached) = self.avatar_cache.lock().await.get(&chat_id).cloned() {
+            return Ok(cached);
+        }
+        let client = self
+            .client
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| "Not connected to Telegram".to_string())?;
+        let chat = self.resolve_chat(&client, chat_id).await?;
+        let Some(downloadable) = chat.photo_downloadable(false) else {
+            self.avatar_cache.lock().await.insert(chat_id, None);
+            return Ok(None);
+        };
+        let mut iter = client.iter_download(&downloadable);
+        let mut bytes = Vec::new();
+        while let Some(chunk) = iter
+            .next()
+            .await
+            .map_err(|e| format_rpc_error("avatar", &e.to_string()))?
+        {
+            bytes.extend_from_slice(&chunk);
+            if bytes.len() > 256 * 1024 {
+                break;
+            }
+        }
+        let data_url = if bytes.is_empty() {
+            None
+        } else {
+            Some(jpeg_bytes_to_data_url(&bytes))
+        };
+        self.avatar_cache
+            .lock()
+            .await
+            .insert(chat_id, data_url.clone());
+        Ok(data_url)
+    }
+
+    /// Loads downloadable documents, videos, audio, archives, AND photos (including album
+    /// `grouped_id` metadata and zero-RPC inline thumbnails) from a specific chat using
+    /// the cached peer and real `offset_id` pagination.
     pub async fn list_media(
         &self,
         chat_id: i64,
@@ -606,24 +1164,8 @@ impl TelegramSessionManager {
                 Ok(Some(msg)) => {
                     scanned += 1;
                     last_msg_id = Some(msg.id());
-                    if let Some(Media::Document(doc)) = msg.media() {
-                        let name = if doc.name().is_empty() {
-                            format!("telegram_{}_{}.bin", chat_id, msg.id())
-                        } else {
-                            doc.name().to_string()
-                        };
-                        items.push(MediaItem {
-                            chat_id,
-                            message_id: msg.id(),
-                            filename: name,
-                            size: doc.size().max(0) as u64,
-                            mime_type: doc
-                                .mime_type()
-                                .unwrap_or("application/octet-stream")
-                                .to_string(),
-                            date_unix: msg.date().timestamp(),
-                            dc_id: None,
-                        });
+                    if let Some(item) = extract_media_item(chat_id, &msg) {
+                        items.push(item);
                         if items.len() >= bounded_limit {
                             break;
                         }
@@ -650,6 +1192,367 @@ impl TelegramSessionManager {
         })
     }
 
+    /// Clean-room TDL-parity JSON message & media metadata export with date/ID/type/query
+    /// filtering and dry-run preview.
+    pub async fn export_chat_json(
+        &self,
+        chat_id: i64,
+        filter: ExportFilter,
+        output_path: Option<&Path>,
+    ) -> Result<ExportChatResult, String> {
+        let client = self
+            .client
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| "Not connected to Telegram".to_string())?;
+        let chat = self.resolve_chat(&client, chat_id).await?;
+        let chat_title = chat.name().to_string();
+        let max_scan = filter.max_messages.unwrap_or(500).clamp(1, 5_000);
+
+        let mut iter = client.iter_messages(&chat);
+        let mut scanned = 0usize;
+        let mut messages = Vec::new();
+        let mut total_media_bytes = 0u64;
+
+        while scanned < max_scan {
+            match iter.next().await {
+                Ok(Some(msg)) => {
+                    scanned += 1;
+                    if let Some(min_id) = filter.min_id {
+                        if msg.id() < min_id {
+                            break;
+                        }
+                    }
+                    let exported = message_to_exported(&msg);
+                    if matches_export_filter(&exported, &filter) {
+                        if let Some(sz) = exported.size {
+                            total_media_bytes = total_media_bytes.saturating_add(sz);
+                        }
+                        messages.push(exported);
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => return Err(format_rpc_error("export", &e.to_string())),
+            }
+        }
+
+        let exported_at_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+
+        let mut result = ExportChatResult {
+            chat_id,
+            chat_title,
+            exported_at_unix,
+            dry_run: filter.dry_run,
+            output_path: None,
+            scanned_messages: scanned,
+            matched_messages: messages.len(),
+            total_media_bytes,
+            messages,
+        };
+
+        if !filter.dry_run {
+            if let Some(path) = output_path {
+                write_json_export_atomic(path, &result)
+                    .map_err(|e| format!("Failed to write JSON export: {e}"))?;
+                result.output_path = Some(path.to_string_lossy().to_string());
+            }
+        }
+
+        Ok(result)
+    }
+
+    /// Clean-room TDL-parity channel/group member export where permitted by Telegram API & chat permissions.
+    pub async fn export_members_json(
+        &self,
+        chat_id: i64,
+        limit: usize,
+        dry_run: bool,
+        output_path: Option<&Path>,
+    ) -> Result<ExportMembersResult, String> {
+        let client = self
+            .client
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| "Not connected to Telegram".to_string())?;
+        let chat = self.resolve_chat(&client, chat_id).await?;
+        let chat_title = chat.name().to_string();
+        let max_members = limit.clamp(1, 5_000);
+
+        let mut iter = client.iter_participants(&chat);
+        let mut members = Vec::new();
+        while members.len() < max_members {
+            match iter.next().await {
+                Ok(Some(part)) => {
+                    let role = match part.role {
+                        grammers_client::types::participant::Role::Creator(_) => "creator",
+                        grammers_client::types::participant::Role::Admin(_) => "admin",
+                        grammers_client::types::participant::Role::Banned(_) => "banned",
+                        grammers_client::types::participant::Role::Left(_) => "left",
+                        grammers_client::types::participant::Role::User(_) => "member",
+                        _ => "member",
+                    };
+                    members.push(ExportedMember {
+                        id: part.user.id(),
+                        first_name: part.user.first_name().to_string(),
+                        last_name: part.user.last_name().map(str::to_string),
+                        username: part.user.username().map(str::to_string),
+                        is_bot: part.user.is_bot(),
+                        role: role.to_string(),
+                    });
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let raw = e.to_string();
+                    if raw.contains("CHAT_ADMIN_REQUIRED") || raw.contains("CHANNEL_PRIVATE") {
+                        return Err(
+                            "Telegram restricts member list export for this chat (admin permission required)."
+                                .into(),
+                        );
+                    }
+                    return Err(format_rpc_error("members", &raw));
+                }
+            }
+        }
+
+        let exported_at_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+
+        let mut result = ExportMembersResult {
+            chat_id,
+            chat_title,
+            exported_at_unix,
+            dry_run,
+            output_path: None,
+            total_members: members.len(),
+            members,
+        };
+
+        if !dry_run {
+            if let Some(path) = output_path {
+                write_json_export_atomic(path, &result)
+                    .map_err(|e| format!("Failed to write member export JSON: {e}"))?;
+                result.output_path = Some(path.to_string_lossy().to_string());
+            }
+        }
+
+        Ok(result)
+    }
+
+    /// Clean-room TDL-parity single or album file upload with real byte-level progress callback.
+    pub async fn upload_files<F>(
+        &self,
+        chat_id: i64,
+        file_paths: &[PathBuf],
+        caption: &str,
+        as_album: bool,
+        on_progress: F,
+    ) -> Result<UploadResult, String>
+    where
+        F: Fn(u64, u64, usize, usize, &str) + Send + Sync + 'static,
+    {
+        if file_paths.is_empty() {
+            return Err("Select at least one file to upload".into());
+        }
+        let client = self
+            .client
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| "Not connected to Telegram".to_string())?;
+        let chat = self.resolve_chat(&client, chat_id).await?;
+
+        let mut file_sizes = Vec::with_capacity(file_paths.len());
+        let mut grand_total = 0u64;
+        for p in file_paths {
+            let meta = tokio::fs::metadata(p)
+                .await
+                .map_err(|e| format!("Cannot read '{}': {e}", p.display()))?;
+            if !meta.is_file() {
+                return Err(format!("'{}' is not a regular file", p.display()));
+            }
+            grand_total = grand_total.saturating_add(meta.len());
+            file_sizes.push(meta.len());
+        }
+
+        let progress_cb: UploadProgressCallback = Arc::new(on_progress);
+        let uploaded_bytes_before = Arc::new(AtomicU64::new(0));
+        let mut uploaded_handles = Vec::with_capacity(file_paths.len());
+
+        for (idx, (path, &size)) in file_paths.iter().zip(file_sizes.iter()).enumerate() {
+            let file_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| format!("upload_{idx}.bin"));
+            let mut f = tokio::fs::File::open(path)
+                .await
+                .map_err(|e| format!("Failed to open '{file_name}': {e}"))?;
+            f.seek(io::SeekFrom::Start(0))
+                .await
+                .map_err(|e| format!("Seek failed on '{file_name}': {e}"))?;
+
+            let file_read = Arc::new(AtomicU64::new(0));
+            let base_done = uploaded_bytes_before.load(Ordering::Relaxed);
+            let mut reader = ProgressAsyncReader {
+                inner: f,
+                file_read: file_read.clone(),
+                base_done,
+                grand_total,
+                file_index: idx + 1,
+                total_files: file_paths.len(),
+                file_name: file_name.clone(),
+                callback: progress_cb.clone(),
+            };
+
+            let uploaded = client
+                .upload_stream(&mut reader, size as usize, file_name.clone())
+                .await
+                .map_err(|e| format!("Upload failed for '{file_name}': {e}"))?;
+            uploaded_bytes_before.fetch_add(size, Ordering::Relaxed);
+            progress_cb(
+                uploaded_bytes_before.load(Ordering::Relaxed),
+                grand_total,
+                idx + 1,
+                file_paths.len(),
+                &file_name,
+            );
+            uploaded_handles.push(uploaded);
+        }
+
+        let mut sent_ids = Vec::new();
+        let send_as_album = as_album && uploaded_handles.len() > 1;
+        if send_as_album {
+            let medias: Vec<InputMedia> = uploaded_handles
+                .into_iter()
+                .enumerate()
+                .map(|(idx, up)| {
+                    let cap = if idx == 0 { caption } else { "" };
+                    InputMedia::caption(cap).file(up)
+                })
+                .collect();
+            let msgs = client
+                .send_album(&chat, medias)
+                .await
+                .map_err(|e| format_rpc_error("upload", &e.to_string()))?;
+            for m in msgs.into_iter().flatten() {
+                sent_ids.push(m.id());
+            }
+        } else {
+            for (idx, up) in uploaded_handles.into_iter().enumerate() {
+                let cap = if idx == 0 { caption } else { "" };
+                let msg = client
+                    .send_message(&chat, InputMessage::text(cap).file(up))
+                    .await
+                    .map_err(|e| format_rpc_error("upload", &e.to_string()))?;
+                sent_ids.push(msg.id());
+            }
+        }
+
+        Ok(UploadResult {
+            chat_id,
+            uploaded_files: file_paths.len(),
+            total_bytes: grand_total,
+            sent_message_ids: sent_ids,
+            as_album: send_as_album,
+        })
+    }
+
+    /// Clean-room TDL-parity message forward / clone (`drop_author: true`) with dry-run preview.
+    pub async fn forward_messages(
+        &self,
+        source_chat_id: i64,
+        destination_chat_id: i64,
+        message_ids: &[i32],
+        drop_author: bool,
+        dry_run: bool,
+    ) -> Result<ForwardResult, String> {
+        if message_ids.is_empty() {
+            return Err("Select at least one message to forward".into());
+        }
+        let client = self
+            .client
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| "Not connected to Telegram".to_string())?;
+        let source = self.resolve_chat(&client, source_chat_id).await?;
+        let dest = self.resolve_chat(&client, destination_chat_id).await?;
+
+        let mode = if drop_author {
+            "clone (drop author)"
+        } else {
+            "forward"
+        };
+        let summary = format!(
+            "{} {} message(s) from '{}' -> '{}'",
+            mode,
+            message_ids.len(),
+            source.name(),
+            dest.name()
+        );
+
+        if dry_run {
+            return Ok(ForwardResult {
+                source_chat_id,
+                destination_chat_id,
+                message_ids: message_ids.to_vec(),
+                drop_author,
+                dry_run: true,
+                forwarded_count: message_ids.len(),
+                preview_summary: summary,
+            });
+        }
+
+        let now_seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(1);
+        let random_ids: Vec<i64> = message_ids
+            .iter()
+            .enumerate()
+            .map(|(idx, &mid)| {
+                now_seed.wrapping_add((idx as i64 + 1).wrapping_mul(7919)) ^ (mid as i64)
+            })
+            .collect();
+
+        let request = tl::functions::messages::ForwardMessages {
+            silent: false,
+            background: false,
+            with_my_score: false,
+            drop_author,
+            drop_media_captions: false,
+            from_peer: source.pack().to_input_peer(),
+            id: message_ids.to_vec(),
+            random_id: random_ids,
+            to_peer: dest.pack().to_input_peer(),
+            top_msg_id: None,
+            schedule_date: None,
+            send_as: None,
+            noforwards: false,
+            quick_reply_shortcut: None,
+        };
+        client
+            .invoke(&request)
+            .await
+            .map_err(|e| format_rpc_error("forward", &e.to_string()))?;
+
+        Ok(ForwardResult {
+            source_chat_id,
+            destination_chat_id,
+            message_ids: message_ids.to_vec(),
+            drop_author,
+            dry_run: false,
+            forwarded_count: message_ids.len(),
+            preview_summary: summary,
+        })
+    }
+
     pub async fn build_chunk_source(
         &self,
         chat_id: i64,
@@ -662,18 +1565,88 @@ impl TelegramSessionManager {
             .clone()
             .ok_or_else(|| "Not connected to Telegram".to_string())?;
         let chat = self.resolve_chat(&client, chat_id).await?;
-        let (location, filename, size) = fetch_doc_location(&client, &chat, message_id).await?;
+        let (location, filename, size) = fetch_media_location(&client, &chat, message_id).await?;
         let src = Arc::new(GrammersChunkSource {
             client,
             chat,
             message_id,
             location: RwLock::new(location),
+            session_vault_path: self.session_vault_path.clone(),
         });
         Ok((src, filename, size))
     }
+}
 
-    pub fn session_path(&self) -> &Path {
-        &self.session_vault_path
+type UploadProgressCallback = Arc<dyn Fn(u64, u64, usize, usize, &str) + Send + Sync>;
+
+struct ProgressAsyncReader {
+    inner: tokio::fs::File,
+    file_read: Arc<AtomicU64>,
+    base_done: u64,
+    grand_total: u64,
+    file_index: usize,
+    total_files: usize,
+    file_name: String,
+    callback: UploadProgressCallback,
+}
+
+impl AsyncRead for ProgressAsyncReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &res {
+            let delta = (buf.filled().len() - before) as u64;
+            if delta > 0 {
+                let done_in_file = self.file_read.fetch_add(delta, Ordering::Relaxed) + delta;
+                let total_done = self
+                    .base_done
+                    .saturating_add(done_in_file)
+                    .min(self.grand_total);
+                (self.callback)(
+                    total_done,
+                    self.grand_total,
+                    self.file_index,
+                    self.total_files,
+                    &self.file_name,
+                );
+            }
+        }
+        res
+    }
+}
+
+fn summarize_chat(chat: &Chat, archived: bool) -> ChatSummary {
+    let (kind, title, has_photo) = match chat {
+        Chat::User(u) => {
+            if u.is_self() {
+                ("saved", "Saved Messages".to_string(), u.photo().is_some())
+            } else if u.is_bot() {
+                ("bot", chat.name().to_string(), u.photo().is_some())
+            } else {
+                ("user", chat.name().to_string(), u.photo().is_some())
+            }
+        }
+        Chat::Group(g) => ("group", chat.name().to_string(), g.photo().is_some()),
+        Chat::Channel(c) => ("channel", chat.name().to_string(), c.photo().is_some()),
+    };
+    ChatSummary {
+        id: chat.id(),
+        title,
+        kind: kind.to_string(),
+        username: chat.username().map(str::to_string),
+        archived,
+        has_photo,
+    }
+}
+
+fn dialog_is_archived(raw: &tl::enums::Dialog) -> bool {
+    match raw {
+        tl::enums::Dialog::Dialog(d) => d.folder_id == Some(1),
+        tl::enums::Dialog::Folder(_) => true,
     }
 }
 
@@ -683,32 +1656,188 @@ async fn fetch_dialogs_rpc(
 ) -> Result<Vec<(ChatSummary, Chat)>, String> {
     let mut dialogs = client.iter_dialogs();
     let mut out = Vec::new();
+    let mut seen_saved = false;
     while let Some(dialog) = dialogs
         .next()
         .await
         .map_err(|e| format!("iter_dialogs failed: {e}"))?
     {
+        let archived = dialog_is_archived(&dialog.raw);
         let chat = dialog.chat().clone();
-        let kind = match &chat {
-            Chat::User(_) => "user",
-            Chat::Group(_) => "group",
-            Chat::Channel(_) => "channel",
-        };
-        let summary = ChatSummary {
-            id: chat.id(),
-            title: chat.name().to_string(),
-            kind: kind.to_string(),
-            username: chat.username().map(str::to_string),
-        };
+        let summary = summarize_chat(&chat, archived);
+        if summary.kind == "saved" {
+            seen_saved = true;
+        }
         out.push((summary, chat));
         if out.len() >= limit {
             break;
         }
     }
+    // Guarantee Saved Messages is reachable even if it hasn't been messaged recently.
+    if !seen_saved {
+        if let Ok(me) = client.get_me().await {
+            let saved_chat = Chat::User(me);
+            let summary = ChatSummary {
+                id: saved_chat.id(),
+                title: "Saved Messages".to_string(),
+                kind: "saved".to_string(),
+                username: saved_chat.username().map(str::to_string),
+                archived: false,
+                has_photo: false,
+            };
+            out.insert(0, (summary, saved_chat));
+        }
+    }
     Ok(out)
 }
 
-async fn fetch_doc_location(
+fn extract_inline_thumbnail(thumbs: &[PhotoSize]) -> Option<String> {
+    for thumb in thumbs {
+        if let PhotoSize::Cached(cached) = thumb {
+            if !cached.bytes.is_empty() {
+                return Some(jpeg_bytes_to_data_url(&cached.bytes));
+            }
+        }
+    }
+    for thumb in thumbs {
+        if let PhotoSize::Stripped(stripped) = thumb {
+            if let Some(jpeg) = expand_stripped_jpeg(&stripped.bytes) {
+                return Some(jpeg_bytes_to_data_url(&jpeg));
+            }
+        }
+    }
+    None
+}
+
+fn extract_media_item(chat_id: i64, msg: &grammers_client::types::Message) -> Option<MediaItem> {
+    let caption = msg.text().to_string();
+    let grouped_id = msg.grouped_id();
+    let date_unix = msg.date().timestamp();
+
+    match msg.media()? {
+        Media::Document(doc) => {
+            let name = if doc.name().is_empty() {
+                format!("telegram_{}_{}.bin", chat_id, msg.id())
+            } else {
+                doc.name().to_string()
+            };
+            let mime = doc
+                .mime_type()
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            let media_kind = classify_media_kind(false, Some(&mime), Some(&name));
+            let thumbs = doc.thumbs();
+            let thumbnail_data_url = extract_inline_thumbnail(&thumbs);
+            Some(MediaItem {
+                chat_id,
+                message_id: msg.id(),
+                filename: name,
+                size: doc.size().max(0) as u64,
+                mime_type: mime,
+                date_unix,
+                dc_id: None,
+                media_kind,
+                grouped_id,
+                caption,
+                thumbnail_data_url,
+            })
+        }
+        Media::Photo(photo) => {
+            let name = format!("photo_{}_{}.jpg", chat_id, msg.id());
+            let thumbs = photo.thumbs();
+            let thumbnail_data_url = extract_inline_thumbnail(&thumbs);
+            Some(MediaItem {
+                chat_id,
+                message_id: msg.id(),
+                filename: name,
+                size: photo.size().max(0) as u64,
+                mime_type: "image/jpeg".to_string(),
+                date_unix,
+                dc_id: None,
+                media_kind: "photo".to_string(),
+                grouped_id,
+                caption,
+                thumbnail_data_url,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn message_to_exported(msg: &grammers_client::types::Message) -> ExportedMessage {
+    let (media_kind, filename, mime_type, size) = match msg.media() {
+        Some(Media::Document(doc)) => {
+            let fname = if doc.name().is_empty() {
+                format!("telegram_{}.bin", msg.id())
+            } else {
+                doc.name().to_string()
+            };
+            let mime = doc
+                .mime_type()
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            let kind = classify_media_kind(false, Some(&mime), Some(&fname));
+            (
+                kind,
+                Some(fname),
+                Some(mime),
+                Some(doc.size().max(0) as u64),
+            )
+        }
+        Some(Media::Photo(photo)) => (
+            "photo".to_string(),
+            Some(format!("photo_{}.jpg", msg.id())),
+            Some("image/jpeg".to_string()),
+            Some(photo.size().max(0) as u64),
+        ),
+        _ => ("text".to_string(), None, None, None),
+    };
+    ExportedMessage {
+        id: msg.id(),
+        date_unix: msg.date().timestamp(),
+        sender_id: msg.sender().map(|s| s.id()),
+        text: msg.text().to_string(),
+        media_kind,
+        filename,
+        mime_type,
+        size,
+        grouped_id: msg.grouped_id(),
+    }
+}
+
+async fn fetch_message_and_album(
+    client: &Client,
+    chat: &Chat,
+    message_id: i32,
+) -> Result<(Option<MediaItem>, Vec<MediaItem>), String> {
+    let msgs = client
+        .get_messages_by_id(chat, &[message_id])
+        .await
+        .map_err(|e| format_rpc_error("media", &format!("get_messages_by_id failed: {e}")))?;
+    let msg = msgs
+        .into_iter()
+        .flatten()
+        .next()
+        .ok_or_else(|| format!("Message {message_id} not found"))?;
+    let primary = extract_media_item(chat.id(), &msg);
+    let mut album_items = Vec::new();
+    if let Some(gid) = msg.grouped_id() {
+        let start = (message_id - 10).max(1);
+        let ids: Vec<i32> = (start..=(message_id + 10)).collect();
+        if let Ok(neighbors) = client.get_messages_by_id(chat, &ids).await {
+            for candidate in neighbors.into_iter().flatten() {
+                if candidate.grouped_id() == Some(gid) {
+                    if let Some(item) = extract_media_item(chat.id(), &candidate) {
+                        album_items.push(item);
+                    }
+                }
+            }
+        }
+    }
+    Ok((primary, album_items))
+}
+
+async fn fetch_media_location(
     client: &Client,
     chat: &Chat,
     message_id: i32,
@@ -722,29 +1851,43 @@ async fn fetch_doc_location(
         .flatten()
         .next()
         .ok_or_else(|| format!("Message {message_id} not found"))?;
-    let Some(Media::Document(doc)) = msg.media() else {
-        return Err("Message does not contain a downloadable document".into());
-    };
-    let location = doc
-        .to_raw_input_location()
-        .ok_or_else(|| "Unable to resolve Telegram InputFileLocation".to_string())?;
-    let filename = if doc.name().is_empty() {
-        format!("telegram_{}_{}.bin", chat.id(), message_id)
-    } else {
-        doc.name().to_string()
-    };
-    let size = doc.size().max(0) as u64;
-    Ok((location, filename, size))
+
+    match msg.media() {
+        Some(Media::Document(doc)) => {
+            let location = doc.to_raw_input_location().ok_or_else(|| {
+                "Unable to resolve Telegram document InputFileLocation".to_string()
+            })?;
+            let filename = if doc.name().is_empty() {
+                format!("telegram_{}_{}.bin", chat.id(), message_id)
+            } else {
+                doc.name().to_string()
+            };
+            let size = doc.size().max(0) as u64;
+            Ok((location, filename, size))
+        }
+        Some(Media::Photo(photo)) => {
+            let location = photo
+                .to_raw_input_location()
+                .ok_or_else(|| "Unable to resolve Telegram photo InputFileLocation".to_string())?;
+            let filename = format!("photo_{}_{}.jpg", chat.id(), message_id);
+            let size = photo.size().max(0) as u64;
+            Ok((location, filename, size))
+        }
+        _ => Err("Message does not contain a downloadable document or photo".into()),
+    }
 }
 
 /// Real Telegram MTProto `ChunkSource` backed by `grammers-client 0.7`:
+/// - Supports both `Media::Document` and `Media::Photo`
 /// - Uses `invoke_in_dc(&request, dc_id)` (request-first order, F-NEW-01 fixed)
+/// - Persists updated DC authorization keys cleanly into the V12 session vault
 /// - Refreshes expired `FILE_REFERENCE_EXPIRED` automatically (F-013)
 pub struct GrammersChunkSource {
     client: Client,
     chat: Chat,
     message_id: i32,
     location: RwLock<tl::enums::InputFileLocation>,
+    session_vault_path: PathBuf,
 }
 
 #[async_trait]
@@ -755,8 +1898,17 @@ impl ChunkSource for GrammersChunkSource {
         self.client
             .invoke_in_dc(&ping, dc_i32)
             .await
-            .map(|_| ())
-            .map_err(|e| FetchError::Transient(format!("DC{dc} authorization failed: {e}")))
+            .map_err(|e| FetchError::Transient(format!("DC{dc} authorization failed: {e}")))?;
+        // Persist newly authorized DC keys into the V12 session vault safely.
+        let bytes = self.client.session().save();
+        let existing_meta = vault::inspect_session_vault(&self.session_vault_path);
+        let _ = vault::save_session_envelope(
+            &self.session_vault_path,
+            &bytes,
+            existing_meta.account_id,
+            existing_meta.created_unix,
+        );
+        Ok(())
     }
 
     async fn fetch(&self, req: &ChunkRequest) -> Result<Vec<u8>, FetchError> {
@@ -787,7 +1939,7 @@ impl ChunkSource for GrammersChunkSource {
                     return Err(FetchError::AuthInvalid);
                 }
                 if msg.contains("FILE_REFERENCE_EXPIRED") {
-                    match fetch_doc_location(&self.client, &self.chat, self.message_id).await {
+                    match fetch_media_location(&self.client, &self.chat, self.message_id).await {
                         Ok((fresh_loc, _, _)) => {
                             *self.location.write().await = fresh_loc;
                             return Err(FetchError::Transient(
@@ -867,7 +2019,7 @@ fn parse_parenthesized_value(msg: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     fn sample_dialogs() -> Vec<(ChatSummary, String)> {
         vec![
@@ -877,15 +2029,19 @@ mod tests {
                     title: "Tech Releases".into(),
                     kind: "channel".into(),
                     username: Some("tech_releases".into()),
+                    archived: false,
+                    has_photo: true,
                 },
                 "peer-1001".into(),
             ),
             (
                 ChatSummary {
                     id: 1002,
-                    title: "Empty Announcements".into(),
+                    title: "Archived Updates".into(),
                     kind: "channel".into(),
                     username: None,
+                    archived: true,
+                    has_photo: false,
                 },
                 "peer-1002".into(),
             ),
@@ -921,7 +2077,6 @@ mod tests {
         let cache = DialogCache::<String>::new();
         let rpc_calls = Arc::new(AtomicUsize::new(0));
 
-        // 1. Initial load fetches once
         let c1 = rpc_calls.clone();
         let first = cache
             .get_or_refresh(50, false, move |_| async move {
@@ -934,7 +2089,6 @@ mod tests {
         assert_eq!(first.chats.len(), 2);
         assert_eq!(rpc_calls.load(Ordering::SeqCst), 1);
 
-        // 2. Subsequent dialog reads come from cache with ZERO additional RPC calls
         let c2 = rpc_calls.clone();
         let second = cache
             .get_or_refresh(50, false, move |_| async move {
@@ -947,10 +2101,25 @@ mod tests {
         assert_eq!(second.chats.len(), 2);
         assert_eq!(rpc_calls.load(Ordering::SeqCst), 1);
 
-        // 3. Channel selection resolves peer directly from cache (zero getDialogs calls)
         assert_eq!(cache.get_peer(1001).await.as_deref(), Some("peer-1001"));
         assert_eq!(cache.get_peer(1002).await.as_deref(), Some("peer-1002"));
         assert_eq!(cache.get_peer(9999).await, None);
+
+        // Direct resolved peer insertion works without getDialogs
+        cache
+            .upsert_peer(
+                ChatSummary {
+                    id: 7777,
+                    title: "Direct Channel".into(),
+                    kind: "channel".into(),
+                    username: Some("direct_ch".into()),
+                    archived: false,
+                    has_photo: false,
+                },
+                "peer-7777".into(),
+            )
+            .await;
+        assert_eq!(cache.get_peer(7777).await.as_deref(), Some("peer-7777"));
     }
 
     #[tokio::test]
@@ -987,13 +2156,11 @@ mod tests {
     #[tokio::test]
     async fn flood_wait_preserves_cached_dialogs_and_blocks_premature_retry() {
         let cache = DialogCache::<String>::new();
-        // Seed cache first
         cache
             .get_or_refresh(50, false, |_| async { Ok(sample_dialogs()) })
             .await
             .unwrap();
 
-        // Force expire cached_at so force_refresh executes the RPC and hits FloodWait
         {
             let mut g = cache.inner.lock().await;
             g.cached_at = Some(Instant::now() - Duration::from_secs(600));
@@ -1011,11 +2178,7 @@ mod tests {
             .await
             .unwrap();
         assert!(res.from_cache);
-        assert_eq!(
-            res.chats.len(),
-            2,
-            "Cached chats must be preserved on FloodWait"
-        );
+        assert_eq!(res.chats.len(), 2);
         assert_eq!(res.flood_wait_remaining_secs, Some(30));
         assert!(res
             .warning
@@ -1024,7 +2187,6 @@ mod tests {
             .starts_with("FLOOD_WAIT:30:dialogs:"));
         assert_eq!(rpc_calls.load(Ordering::SeqCst), 1);
 
-        // Immediate retry while FloodWait is active MUST NOT hit Telegram again
         let c2 = rpc_calls.clone();
         let res2 = cache
             .get_or_refresh(50, true, move |_| async move {
@@ -1035,11 +2197,7 @@ mod tests {
             .unwrap();
         assert!(res2.from_cache);
         assert!(res2.flood_wait_remaining_secs.unwrap_or(0) >= 25);
-        assert_eq!(
-            rpc_calls.load(Ordering::SeqCst),
-            1,
-            "Refresh during active FloodWait must not call RPC"
-        );
+        assert_eq!(rpc_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

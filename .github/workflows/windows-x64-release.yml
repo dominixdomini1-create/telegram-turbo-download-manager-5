@@ -1,7 +1,7 @@
-name: Windows 11 x64 Release Candidate CI
+name: Windows 11 x64 V12 Release CI
 on:
   push:
-    branches: [main]
+    branches: [main, "v12-*"]
   pull_request:
   workflow_dispatch:
 
@@ -24,15 +24,16 @@ jobs:
       - name: Gate A — Rust Clippy (Workspace)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Gate B — Run turbo-engine Unit, Adaptive & Crash-Recovery Tests
-        run: cargo test -p turbo-engine --all-targets -- --nocapture
+      - name: Gate B — Run Full Rust Workspace Tests (DPAPI, Session Persistence, SQLite Migration, Engine)
+        run: cargo test --workspace --all-targets -- --nocapture
 
       - name: Gate C — Cargo Workspace Check (Windows x64 MSVC)
         run: cargo check --workspace --target x86_64-pc-windows-msvc
 
-      - name: Gate A/C — Frontend Install & Production Build
+      - name: Gate A/B/C — Frontend Install, Unit Tests & Production Build
         run: |
           if (Test-Path package-lock.json) { npm ci } else { npm install }
+          npx --yes tsx --test src/app/settingsLogic.test.ts
           npm run build
 
       - name: Gate C — Build Tauri 2 Windows 11 x64 MSI & NSIS Installers
@@ -46,10 +47,10 @@ jobs:
           if ($msi.Length -eq 0 -or $exe.Length -eq 0) { throw "Empty installer artifact" }
           Get-FileHash -Algorithm SHA256 $msi.FullName, $exe.FullName | Format-Table -AutoSize
 
-      - name: Upload Windows 11 x64 Release Candidate Artifacts
+      - name: Upload Windows 11 x64 V12 Release Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Telegram-Turbo-Download-Manager-V10-RC-Windows-x64
+          name: Telegram-Turbo-Download-Manager-V12-RC-Windows-x64
           if-no-files-found: error
           path: |
             target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi

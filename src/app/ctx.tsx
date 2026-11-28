@@ -19,6 +19,7 @@ import {
   type AppSettings,
   type ChatSummary,
   type EngineSnapshot,
+  type FullSessionDiagnostics,
   type LiveAuthState,
   type MediaItem,
 } from "./tauriBridge";
@@ -58,6 +59,11 @@ interface AppContextValue {
   setActiveTab: (tab: NavTab) => void;
   auth: LiveAuthState;
   setAuth: React.Dispatch<React.SetStateAction<LiveAuthState>>;
+  autoRestoring: boolean;
+  authRestoreError: string | null;
+  setAuthRestoreError: (msg: string | null) => void;
+  sessionDiagnostics: FullSessionDiagnostics | null;
+  refreshSessionDiagnostics: () => Promise<void>;
   snap: EngineSnapshot | null;
   settings: AppSettings;
   t: Dict;
@@ -72,7 +78,7 @@ interface AppContextValue {
   dismissToast: (id: number) => void;
   throughputHistory: ThroughputPoint[];
 
-  // Shared Telegram dialog/media cache so switching tabs never re-triggers getDialogs
+  // Shared Telegram dialog/media/avatar cache so switching tabs never re-triggers getDialogs
   chats: ChatSummary[];
   chatsFromCache: boolean;
   chatsLoadedOnce: boolean;
@@ -83,6 +89,9 @@ interface AppContextValue {
   selectedChatId: number | null;
   setSelectedChatId: (id: number | null) => void;
   mediaByChat: Record<number, CachedMediaState>;
+  avatarByChat: Record<number, string | null>;
+  loadChatAvatar: (chatId: number) => Promise<void>;
+  upsertResolvedChat: (chat: ChatSummary) => void;
   loadChats: (forceRefresh?: boolean) => Promise<void>;
   loadChatMedia: (chatId: number, append?: boolean) => Promise<void>;
   mediaLoadingChatId: number | null;
@@ -90,14 +99,16 @@ interface AppContextValue {
   clearTelegramCache: () => void;
 }
 
-const PREVIEW_STORAGE_KEY = "telegram_turbo_v11_preview_settings";
+const PREVIEW_STORAGE_KEY = "telegram_turbo_v12_preview_settings";
 const MAX_THROUGHPUT_SAMPLES = 90;
 
 const Ctx = createContext<AppContextValue | null>(null);
 
 function loadPreviewSettings(): AppSettings {
   try {
-    const raw = localStorage.getItem(PREVIEW_STORAGE_KEY);
+    const raw =
+      localStorage.getItem(PREVIEW_STORAGE_KEY) ||
+      localStorage.getItem("telegram_turbo_v11_preview_settings");
     if (!raw) return { ...DEFAULT_SETTINGS };
     return normalizeSettings(JSON.parse(raw) as Partial<AppSettings>);
   } catch {
@@ -109,6 +120,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const isTauri = useMemo(() => isTauriRuntime(), []);
   const [activeTab, setActiveTab] = useState<NavTab>("dashboard");
   const [auth, setAuth] = useState<LiveAuthState>({ step: "disconnected" });
+  const [autoRestoring, setAutoRestoring] = useState(false);
+  const [authRestoreError, setAuthRestoreError] = useState<string | null>(null);
+  const [sessionDiagnostics, setSessionDiagnostics] = useState<FullSessionDiagnostics | null>(null);
   const [snap, setSnap] = useState<EngineSnapshot | null>(null);
   const [settings, setSettings] = useState<AppSettings>(() =>
     isTauri ? { ...DEFAULT_SETTINGS } : loadPreviewSettings()
@@ -126,11 +140,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [mediaFloodUntil, setMediaFloodUntil] = useState<number | null>(null);
   const [selectedChatId, setSelectedChatId] = useState<number | null>(null);
   const [mediaByChat, setMediaByChat] = useState<Record<number, CachedMediaState>>({});
+  const [avatarByChat, setAvatarByChat] = useState<Record<number, string | null>>({});
   const [mediaLoadingChatId, setMediaLoadingChatId] = useState<number | null>(null);
   const [mediaErrorByChat, setMediaErrorByChat] = useState<Record<number, string | null>>({});
 
   const toastSeq = useRef(1);
   const chatsInFlight = useRef(false);
+  const avatarInFlight = useRef<Set<number>>(new Set());
+  const autoRestoreAttemptedRef = useRef(false);
   const restoredPendingRef = useRef(false);
 
   const dismissToast = useCallback((id: number) => {
@@ -142,7 +159,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setToasts((prev) => [...prev.slice(-3), { id, kind, text }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((item) => item.id !== id));
-    }, 4200);
+    }, 5200);
   }, []);
 
   // Synchronize document direction, lang, and dark class immediately whenever settings change.
@@ -152,6 +169,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     document.documentElement.dir = lang === "ar" ? "rtl" : "ltr";
     document.documentElement.classList.toggle("dark", settings.theme === "dark");
   }, [settings.language, settings.theme]);
+
+  const refreshSessionDiagnostics = useCallback(async () => {
+    if (!isTauri) return;
+    try {
+      const diag = await tauriApi.authDiagnostics();
+      setSessionDiagnostics(diag);
+    } catch {
+      // ignore transient diagnostics error
+    }
+  }, [isTauri]);
 
   const refreshSnapshot = useCallback(async () => {
     if (!isTauri) return;
@@ -179,16 +206,49 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [isTauri]);
 
+  // V12 Startup: fetch snapshot + diagnostics and automatically restore saved DPAPI session
   useEffect(() => {
     if (!isTauri) return;
-    tauriApi
-      .authStatus()
-      .then((st) => setAuth(st))
-      .catch(() => {});
     refreshSnapshot();
+    refreshSessionDiagnostics();
+
+    if (!autoRestoreAttemptedRef.current) {
+      autoRestoreAttemptedRef.current = true;
+      setAutoRestoring(true);
+      (async () => {
+        try {
+          const loadedSettings = await tauriApi
+            .getSettings()
+            .then((s) => normalizeSettings(s))
+            .catch(() => DEFAULT_SETTINGS);
+          const langAtBoot: Lang = loadedSettings.language === "en" ? "en" : "ar";
+          const d = dict[langAtBoot];
+
+          const res = await tauriApi.authAutoRestore();
+          setAuth(res.state);
+          if (res.restored && res.state.step === "ready") {
+            setAuthRestoreError(null);
+            notify("success", d.authSessionRestored);
+            if (res.migrated_from_v11) {
+              notify("info", d.authMigratedFromV11);
+            } else if (res.recovered_from_backup) {
+              notify("info", d.authRecoveredFromBackup);
+            }
+          } else if (res.error) {
+            setAuthRestoreError(res.error);
+          }
+          await refreshSessionDiagnostics();
+        } catch (e) {
+          setAuthRestoreError(String(e));
+        } finally {
+          setAutoRestoring(false);
+        }
+      })();
+    }
+
     const timer = window.setInterval(refreshSnapshot, 750);
     return () => window.clearInterval(timer);
-  }, [isTauri, refreshSnapshot]);
+  }, [isTauri, notify, refreshSessionDiagnostics, refreshSnapshot]);
 
   // Auto-restore pending tasks once Telegram auth becomes ready
   useEffect(() => {
@@ -256,7 +316,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setChatsLoading(true);
       setChatsError(null);
       try {
-        const res = await tauriApi.listChats(100, forceRefresh);
+        const res = await tauriApi.listChats(150, forceRefresh);
         setChats(res.chats);
         setChatsFromCache(res.from_cache);
         setChatsLoadedOnce(true);
@@ -281,6 +341,34 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     },
     [isTauri, auth.step, dialogFloodUntil]
+  );
+
+  const upsertResolvedChat = useCallback((chat: ChatSummary) => {
+    setChats((prev) => {
+      if (prev.some((c) => c.id === chat.id)) {
+        return prev.map((c) => (c.id === chat.id ? { ...c, ...chat } : c));
+      }
+      return [chat, ...prev];
+    });
+  }, []);
+
+  const loadChatAvatar = useCallback(
+    async (chatId: number) => {
+      if (!isTauri || auth.step !== "ready") return;
+      if (avatarByChat[chatId] !== undefined || avatarInFlight.current.has(chatId)) {
+        return;
+      }
+      avatarInFlight.current.add(chatId);
+      try {
+        const url = await tauriApi.getChatAvatar(chatId);
+        setAvatarByChat((prev) => ({ ...prev, [chatId]: url ?? null }));
+      } catch {
+        setAvatarByChat((prev) => ({ ...prev, [chatId]: null }));
+      } finally {
+        avatarInFlight.current.delete(chatId);
+      }
+    },
+    [isTauri, auth.step, avatarByChat]
   );
 
   const loadChatMedia = useCallback(
@@ -339,6 +427,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setChatsError(null);
     setSelectedChatId(null);
     setMediaByChat({});
+    setAvatarByChat({});
     setMediaErrorByChat({});
     setDialogFloodUntil(null);
     setMediaFloodUntil(null);
@@ -354,6 +443,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setActiveTab,
     auth,
     setAuth,
+    autoRestoring,
+    authRestoreError,
+    setAuthRestoreError,
+    sessionDiagnostics,
+    refreshSessionDiagnostics,
     snap,
     settings,
     t,
@@ -377,6 +471,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     selectedChatId,
     setSelectedChatId,
     mediaByChat,
+    avatarByChat,
+    loadChatAvatar,
+    upsertResolvedChat,
     loadChats,
     loadChatMedia,
     mediaLoadingChatId,

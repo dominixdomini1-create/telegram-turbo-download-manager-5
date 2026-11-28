@@ -1,5 +1,6 @@
 //! Redacts Telegram credentials, 5–6 digit login codes, 2FA passwords, API hashes,
-//! and session tokens before any log or diagnostic payload is stored or sent to the UI.
+//! phone numbers in auth fields, and session tokens before any log or diagnostic
+//! payload is stored or sent to the UI.
 
 pub fn redact_secrets(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -11,16 +12,20 @@ pub fn redact_secrets(input: &str) -> String {
         let lower = word.to_ascii_lowercase();
         if let Some(eq) = word.find('=') {
             let key = &lower[..eq];
-            if key.contains("hash")
-                || key.contains("token")
-                || key.contains("secret")
-                || key.contains("password")
-                || key.contains("pass")
-                || key.contains("code")
-                || key.contains("session")
+            let val = word[eq + 1..].trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            if is_sensitive_key(key)
+                || (val.len() >= 32 && val.bytes().all(|b| b.is_ascii_hexdigit()))
             {
                 out.push_str(&word[..=eq]);
                 out.push_str("[REDACTED]");
+                continue;
+            }
+        }
+        if let Some(colon) = word.find(':') {
+            let key = lower[..colon].trim_matches('"');
+            if is_sensitive_key(key) && colon + 1 < word.len() {
+                out.push_str(&word[..=colon]);
+                out.push_str("\"[REDACTED]\"");
                 continue;
             }
         }
@@ -31,14 +36,26 @@ pub fn redact_secrets(input: &str) -> String {
             out.push_str("[REDACTED_CODE]");
             continue;
         }
-        // Redact 32-char hex strings (Telegram api_hash)
-        if trimmed.len() == 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            out.push_str("[REDACTED_HASH]");
+        // Redact 32+ char hex strings (Telegram api_hash, DPAPI ciphertext, session hex)
+        if trimmed.len() >= 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            out.push_str("[REDACTED_HEX]");
             continue;
         }
         out.push_str(word);
     }
     out
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    key.contains("hash")
+        || key.contains("token")
+        || key.contains("secret")
+        || key.contains("password")
+        || key.contains("pass")
+        || key.contains("code")
+        || key.contains("session")
+        || key.contains("encrypted_payload")
+        || key.contains("auth_key")
 }
 
 #[cfg(test)]
@@ -53,5 +70,17 @@ mod tests {
         assert!(!r.contains("0123456789abcdef"));
         assert!(!r.contains("mysecret"));
         assert!(r.contains("[REDACTED_CODE]"));
+    }
+
+    #[test]
+    fn redacts_long_session_hex_and_json_fields() {
+        let long_hex = "a".repeat(64);
+        let s = format!(
+            "\"api_hash\":\"0123456789abcdef0123456789abcdef\" payload {long_hex} session_bytes=deadbeef"
+        );
+        let r = redact_secrets(&s);
+        assert!(!r.contains("0123456789abcdef"));
+        assert!(!r.contains(&long_hex));
+        assert!(!r.contains("deadbeef"));
     }
 }

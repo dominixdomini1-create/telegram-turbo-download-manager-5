@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use turbo_engine::chunk::{is_supported_chunk_size, CHUNK_SIZE_512K};
+use turbo_engine::links::build_download_destination;
 use turbo_engine::manifest::{manifest_path, part_path};
 use turbo_engine::queue::{DownloadQueue, JobStatus, QueueConfig};
 use turbo_engine::sanitize::{safe_join, sanitize_filename};
@@ -27,6 +28,16 @@ pub struct JobView {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct UploadProgressView {
+    pub active: bool,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub file_index: usize,
+    pub total_files: usize,
+    pub current_file: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct EngineSnapshot {
     pub jobs: Vec<JobView>,
     pub history: Vec<HistoryRecord>,
@@ -43,6 +54,7 @@ pub struct EngineSnapshot {
     pub avg_latency_ms: f64,
     pub dialog_flood_wait_secs: Option<u64>,
     pub peak_running: usize,
+    pub upload_progress: Option<UploadProgressView>,
     pub logs: Vec<String>,
 }
 
@@ -151,6 +163,7 @@ pub fn validate_restored_path(base_dir: &Path, candidate: &Path) -> Result<PathB
 }
 
 pub struct AppState {
+    pub app_data_dir: PathBuf,
     pub db: Arc<AppDb>,
     pub tg: Arc<TelegramSessionManager>,
     pub queue: Arc<DownloadQueue>,
@@ -158,6 +171,7 @@ pub struct AppState {
     pub reserved_paths: Arc<Mutex<HashSet<String>>>,
     /// Tracks active completion monitors so resumed/restored jobs always have exactly one watcher (V3-HIGH-01 fixed).
     pub monitored_jobs: Arc<Mutex<HashSet<String>>>,
+    pub upload_progress: Arc<Mutex<Option<UploadProgressView>>>,
     pub logs: Arc<Mutex<Vec<String>>>,
     pub log_level: Arc<Mutex<String>>,
 }
@@ -166,7 +180,7 @@ impl AppState {
     pub fn initialize(app_data_dir: PathBuf) -> Result<Self, String> {
         let db = Arc::new(AppDb::open(&app_data_dir.join("turbo.sqlite3"))?);
         let mut init_logs = vec![
-            "INFO: Turbo Engine V11 initialized (Rust MTProto engine + grammers 0.7 + DPAPI Vault + SQLite WAL)."
+            "INFO: Turbo Engine V12 initialized (Rust MTProto engine + grammers 0.7 + Versioned DPAPI Vault + SQLite WAL)."
                 .into(),
         ];
         let settings = match db.load_settings() {
@@ -190,12 +204,14 @@ impl AppState {
             },
         ));
         Ok(Self {
+            app_data_dir,
             db,
             tg,
             queue,
             meta: Arc::new(Mutex::new(HashMap::new())),
             reserved_paths: Arc::new(Mutex::new(HashSet::new())),
             monitored_jobs: Arc::new(Mutex::new(HashSet::new())),
+            upload_progress: Arc::new(Mutex::new(None)),
             logs: Arc::new(Mutex::new(init_logs)),
             log_level: Arc::new(Mutex::new(settings.log_level)),
         })
@@ -240,11 +256,31 @@ impl AppState {
         reserved.lock().unwrap().remove(&reservation_key(p));
     }
 
-    /// Atomically chooses and reserves a collision-free destination path (case-insensitive on Windows, V3-MED-06 fixed).
-    pub fn reserve_destination(&self, base_dir: &Path, raw_name: &str) -> Result<PathBuf, String> {
-        let clean = sanitize_filename(raw_name);
-        let base = safe_join(base_dir, Path::new(&clean))
-            .ok_or_else(|| "Rejected unsafe destination path".to_string())?;
+    /// Atomically chooses and reserves a collision-free destination path, optionally organized
+    /// into `<base_dir>/<channel>/<YYYY-MM>/<filename>` when `organize_by_channel` is enabled.
+    pub fn reserve_organized_destination(
+        &self,
+        base_dir: &Path,
+        channel_title: Option<&str>,
+        date_unix: i64,
+        raw_name: &str,
+        organize_by_channel: bool,
+    ) -> Result<PathBuf, String> {
+        let target = if organize_by_channel {
+            let organized =
+                build_download_destination(base_dir, channel_title, date_unix, raw_name, true);
+            validate_restored_path(base_dir, &organized)?
+        } else {
+            let clean = sanitize_filename(raw_name);
+            safe_join(base_dir, Path::new(&clean))
+                .ok_or_else(|| "Rejected unsafe destination path".to_string())?
+        };
+
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Cannot create destination directory: {e}"))?;
+        }
+
         let mut guard = self.reserved_paths.lock().unwrap();
         let is_free = |p: &Path, set: &HashSet<String>| {
             !set.contains(&reservation_key(p))
@@ -252,19 +288,19 @@ impl AppState {
                 && !part_path(p).exists()
                 && !manifest_path(p).exists()
         };
-        if is_free(&base, &guard) {
-            guard.insert(reservation_key(&base));
-            return Ok(base);
+        if is_free(&target, &guard) {
+            guard.insert(reservation_key(&target));
+            return Ok(target);
         }
-        let stem = base
+        let stem = target
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "file".into());
-        let ext = base
+        let ext = target
             .extension()
             .map(|s| format!(".{}", s.to_string_lossy()))
             .unwrap_or_default();
-        let parent = base.parent().map(Path::to_path_buf).unwrap_or_default();
+        let parent = target.parent().map(Path::to_path_buf).unwrap_or_default();
         for n in 2..100_000 {
             let cand = parent.join(format!("{stem} ({n}){ext}"));
             if is_free(&cand, &guard) {
@@ -291,6 +327,7 @@ impl AppState {
             }
         };
         let dialog_flood_wait_secs = self.tg.dialog_flood_wait_remaining().await;
+        let upload_progress = self.upload_progress.lock().unwrap().clone();
 
         let meta = self.meta.lock().unwrap();
         let mut jobs = Vec::new();
@@ -369,6 +406,7 @@ impl AppState {
             avg_latency_ms,
             dialog_flood_wait_secs,
             peak_running: self.queue.peak_running(),
+            upload_progress,
             logs: self.logs.lock().unwrap().clone(),
         }
     }

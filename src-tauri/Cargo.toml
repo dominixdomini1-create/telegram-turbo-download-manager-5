@@ -1,6 +1,6 @@
 [package]
 name = "telegram-turbo-desktop"
-version = "1.0.0"
+version = "1.2.0"
 edition = "2021"
 license = "MIT"
 description = "Windows 11 x64 Tauri 2 desktop application wrapping Candidate C turbo-engine"

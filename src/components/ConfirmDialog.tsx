@@ -10,6 +10,7 @@ export interface ConfirmDialogProps {
   cancelLabel: string;
   danger?: boolean;
   busy?: boolean;
+  children?: React.ReactNode;
   onConfirm: () => void | Promise<void>;
   onClose: () => void;
 }
@@ -22,6 +23,7 @@ export function ConfirmDialog({
   cancelLabel,
   danger = true,
   busy = false,
+  children,
   onConfirm,
   onClose,
 }: ConfirmDialogProps) {
@@ -70,6 +72,7 @@ export function ConfirmDialog({
               <p className="mt-1.5 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
                 {body}
               </p>
+              {children && <div className="mt-3">{children}</div>}
             </div>
           </div>
           <button

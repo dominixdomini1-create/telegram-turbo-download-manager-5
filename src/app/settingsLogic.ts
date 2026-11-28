@@ -57,6 +57,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   verify_sha256: true,
   log_level: "info",
   perf_monitoring: true,
+  organize_by_channel: false,
+  download_photos: true,
+  download_albums: true,
 };
 
 export function isSupportedChunkSize(bytes: number): boolean {
@@ -312,5 +315,96 @@ export function normalizeSettings(partial?: Partial<AppSettings> | null): AppSet
       partial.log_level === "debug"
         ? partial.log_level
         : DEFAULT_SETTINGS.log_level,
+    organize_by_channel:
+      typeof partial.organize_by_channel === "boolean"
+        ? partial.organize_by_channel
+        : DEFAULT_SETTINGS.organize_by_channel,
+    download_photos:
+      typeof partial.download_photos === "boolean"
+        ? partial.download_photos
+        : DEFAULT_SETTINGS.download_photos,
+    download_albums:
+      typeof partial.download_albums === "boolean"
+        ? partial.download_albums
+        : DEFAULT_SETTINGS.download_albums,
   };
+}
+
+export interface ParsedTelegramLinkInput {
+  kind: "username" | "public_message" | "private_message";
+  username?: string;
+  channelId?: number;
+  messageId?: number;
+  hasMessage: boolean;
+}
+
+/**
+ * Pure frontend mirror of Rust `engine::links::parse_telegram_target` for immediate
+ * UI validation and button state hints (open channel vs direct message download).
+ */
+export function parseTelegramLinkInput(raw: string): ParsedTelegramLinkInput | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith("@")) {
+    const u = trimmed.slice(1).trim();
+    if (/^[a-zA-Z0-9_]{3,64}$/.test(u)) {
+      return { kind: "username", username: u, hasMessage: false };
+    }
+    return null;
+  }
+
+  let rest = trimmed
+    .replace(/^https?:\/\//i, "")
+    .replace(/^www\./i, "");
+
+  if (rest.toLowerCase().startsWith("t.me/")) {
+    rest = rest.slice(5);
+  } else if (rest.toLowerCase().startsWith("telegram.me/")) {
+    rest = rest.slice(12);
+  } else if (rest.toLowerCase().startsWith("telegram.dog/")) {
+    rest = rest.slice(13);
+  } else {
+    if (/^[a-zA-Z0-9_]{3,64}$/.test(rest)) {
+      return { kind: "username", username: rest, hasMessage: false };
+    }
+    return null;
+  }
+
+  const clean = rest.split(/[?#]/)[0];
+  const parts = clean.split("/").filter(Boolean);
+  if (parts.length === 0) return null;
+
+  if (parts[0] === "c") {
+    const channelId = Number(parts[1]);
+    if (!Number.isInteger(channelId) || channelId <= 0) return null;
+    const rawMsg = parts.length >= 4 ? parts[3] : parts[2];
+    const msgId = Number(rawMsg);
+    if (!Number.isInteger(msgId) || msgId <= 0) return null;
+    return {
+      kind: "private_message",
+      channelId,
+      messageId: msgId,
+      hasMessage: true,
+    };
+  }
+
+  const normalized = parts[0] === "s" ? parts.slice(1) : parts;
+  if (normalized.length === 0) return null;
+  const username = normalized[0];
+  if (!/^[a-zA-Z0-9_]{3,64}$/.test(username)) return null;
+
+  if (normalized.length >= 2) {
+    const last = normalized[normalized.length - 1];
+    const msgId = Number(last);
+    if (Number.isInteger(msgId) && msgId > 0) {
+      return {
+        kind: "public_message",
+        username,
+        messageId: msgId,
+        hasMessage: true,
+      };
+    }
+  }
+  return { kind: "username", username, hasMessage: false };
 }

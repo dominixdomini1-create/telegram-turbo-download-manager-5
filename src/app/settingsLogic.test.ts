@@ -11,6 +11,7 @@ import {
   isSupportedChunkSize,
   normalizeSettings,
   parseFloodWaitError,
+  parseTelegramLinkInput,
   validateSettings,
 } from "./settingsLogic";
 import { dict } from "./i18n";
@@ -170,9 +171,39 @@ test("classifyFileType and normalizeSettings handle partial V10 settings cleanly
   assert.equal(migrated.chunk_size_bytes, CHUNK_SIZE_512K);
   assert.equal(migrated.worker_mode, "adaptive");
   assert.equal(migrated.auto_resume, true);
+  assert.equal(migrated.organize_by_channel, false);
+  assert.equal(migrated.download_photos, true);
+  assert.equal(migrated.download_albums, true);
 });
 
-test("Arabic and English i18n dictionaries have 100% key parity and non-empty strings", () => {
+test("parseTelegramLinkInput parses @username, public, and private t.me links accurately", () => {
+  assert.deepEqual(parseTelegramLinkInput("@durov"), {
+    kind: "username",
+    username: "durov",
+    hasMessage: false,
+  });
+  assert.deepEqual(parseTelegramLinkInput("https://t.me/s/my_channel/482?single"), {
+    kind: "public_message",
+    username: "my_channel",
+    messageId: 482,
+    hasMessage: true,
+  });
+  assert.deepEqual(parseTelegramLinkInput("https://t.me/c/1987654321/99"), {
+    kind: "private_message",
+    channelId: 1987654321,
+    messageId: 99,
+    hasMessage: true,
+  });
+  assert.deepEqual(parseTelegramLinkInput("t.me/c/1987654321/7/204"), {
+    kind: "private_message",
+    channelId: 1987654321,
+    messageId: 204,
+    hasMessage: true,
+  });
+  assert.equal(parseTelegramLinkInput("https://example.com/not-telegram"), null);
+});
+
+test("Arabic and English i18n dictionaries have 100% key parity and exact V12 restore messages", () => {
   const arKeys = Object.keys(dict.ar).sort();
   const enKeys = Object.keys(dict.en).sort();
   assert.deepEqual(arKeys, enKeys);
@@ -181,4 +212,8 @@ test("Arabic and English i18n dictionaries have 100% key parity and non-empty st
     assert.ok(dict.ar[k].trim().length > 0, `Empty Arabic translation for ${key}`);
     assert.ok(dict.en[k].trim().length > 0, `Empty English translation for ${key}`);
   }
+  assert.equal(dict.ar.authSessionRestored, "تم استعادة جلسة Telegram بنجاح.");
+  assert.equal(dict.en.authSessionRestored, "Telegram session restored successfully.");
+  assert.equal(dict.ar.versionTag, "V12");
+  assert.equal(dict.en.versionTag, "V12");
 });
